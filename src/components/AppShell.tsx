@@ -436,16 +436,16 @@ export function AppShell({children}: {children: React.ReactNode}) {
         </header>
 
         {/* Scrollable page body */}
-        <main className="flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-5 lg:py-7 pb-24 lg:pb-10">
+        <main className="flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-5 lg:py-7 pb-[calc(8.5rem+env(safe-area-inset-bottom))] lg:pb-10">
           <div key={route} className="animate-page-enter">
             {children}
           </div>
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Tab Bar (<= 60px so header 56 + bar 60 = 116px < 15% of 844px viewport) */}
+      {/* Mobile Fixed Bottom Tab Bar (lifted above bottom-right floating host badges with safe-area support) */}
       <nav
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-[58px] bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 items-center pb-safe"
+        className="lg:hidden fixed bottom-[calc(4rem+env(safe-area-inset-bottom))] inset-x-3 z-30 h-14 rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-lg shadow-[#071022]/10 grid grid-cols-5 items-center overflow-hidden"
         aria-label="شريط التنقل السفلي"
       >
         {mobileTabs.map((item) => {
@@ -720,7 +720,7 @@ export function AppShell({children}: {children: React.ReactNode}) {
       {/* Toast Feedback */}
       {toast && (
         <div
-          className="fixed bottom-20 lg:bottom-6 left-4 right-4 sm:left-6 sm:right-auto sm:w-96 z-50 animate-modal-enter"
+          className="fixed bottom-[calc(8.25rem+env(safe-area-inset-bottom))] lg:bottom-6 left-4 right-4 sm:left-6 sm:right-auto sm:w-96 z-50 animate-modal-enter"
           role="status"
           aria-live="polite"
         >
