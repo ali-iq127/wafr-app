@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   Award,
   CheckCircle2,
@@ -75,6 +75,52 @@ export function AppShell({children}: {children: React.ReactNode}) {
     resetDemoData,
   } = useWafr();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isSwipingUp, setIsSwipingUp] = useState(false);
+  const touchStartYRef = useRef<number | null>(null);
+  const touchStartAtHandleRef = useRef(false);
+  const drawerScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
+
+  const handleDrawerTouchStart = (e: React.TouchEvent<HTMLDivElement>, fromHandle = false) => {
+    touchStartYRef.current = e.touches[0]?.clientY ?? null;
+    touchStartAtHandleRef.current = fromHandle;
+    setIsSwipingUp(false);
+  };
+
+  const handleDrawerTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (touchStartYRef.current === null) return;
+    const currentY = e.touches[0]?.clientY ?? touchStartYRef.current;
+    const deltaY = currentY - touchStartYRef.current;
+    const el = drawerScrollRef.current;
+    const atBottom = el ? el.scrollTop + el.clientHeight >= el.scrollHeight - 4 : true;
+    if (deltaY < -14 && (touchStartAtHandleRef.current || atBottom)) {
+      setIsSwipingUp(true);
+    } else if (deltaY > 6) {
+      setIsSwipingUp(false);
+    }
+  };
+
+  const handleDrawerTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (touchStartYRef.current === null) return;
+    const endY = e.changedTouches[0]?.clientY ?? touchStartYRef.current;
+    const deltaY = endY - touchStartYRef.current;
+    const el = drawerScrollRef.current;
+    const atBottom = el ? el.scrollTop + el.clientHeight >= el.scrollHeight - 4 : true;
+    if (deltaY < -48 && (touchStartAtHandleRef.current || atBottom)) {
+      setMobileMenuOpen(false);
+    }
+    touchStartYRef.current = null;
+    touchStartAtHandleRef.current = false;
+    setIsSwipingUp(false);
+  };
 
   const selectedBusinessName = selectedCustomerCafeId
     ? merchants.find((m) => m.id === selectedCustomerCafeId)?.name
@@ -375,11 +421,16 @@ export function AppShell({children}: {children: React.ReactNode}) {
 
             <button
               type="button"
-              onClick={() => setMobileMenuOpen(true)}
+              onClick={() => setMobileMenuOpen((open) => !open)}
               className="lg:hidden inline-flex items-center justify-center w-10 h-10 rounded-lg border border-slate-200 text-[#071022] hover:bg-slate-100 cursor-pointer shrink-0"
-              aria-label="فتح القائمة"
+              aria-label={mobileMenuOpen ? 'إغلاق القائمة' : 'فتح القائمة'}
+              aria-expanded={mobileMenuOpen}
             >
-              <Menu className="w-5 h-5" strokeWidth={1.8} />
+              {mobileMenuOpen ? (
+                <X className="w-5 h-5" strokeWidth={1.8} />
+              ) : (
+                <Menu className="w-5 h-5" strokeWidth={1.8} />
+              )}
             </button>
           </div>
         </header>
@@ -428,89 +479,133 @@ export function AppShell({children}: {children: React.ReactNode}) {
         </button>
       </nav>
 
-      {/* Mobile Navigation Drawer / Bottom Sheet */}
-      {mobileMenuOpen && (
+      {/* Mobile Navigation Top Drawer (slides down from top on open, slides up on close) */}
+      <div
+        className={`lg:hidden fixed inset-0 z-50 transition-opacity duration-250 ease-out ${
+          mobileMenuOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+        aria-hidden={!mobileMenuOpen}
+      >
+        {/* Backdrop */}
         <div
-          className="lg:hidden fixed inset-0 z-50 bg-[#040914]/60 backdrop-blur-xs flex items-end"
+          className="absolute inset-0 bg-[#040914]/60 backdrop-blur-xs"
           onClick={() => setMobileMenuOpen(false)}
+        />
+
+        {/* Top Drawer Panel */}
+        <div
+          ref={drawerScrollRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label="قائمة التنقل"
+          onTouchStart={(e) => handleDrawerTouchStart(e, false)}
+          onTouchMove={handleDrawerTouchMove}
+          onTouchEnd={handleDrawerTouchEnd}
+          onTouchCancel={() => {
+            touchStartYRef.current = null;
+            setIsSwipingUp(false);
+          }}
+          className={`relative top-0 inset-x-0 w-full bg-[#071022] text-white rounded-b-2xl shadow-2xl border-b border-white/10 max-h-[82dvh] overflow-y-auto px-5 pt-4 pb-3 transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
+            mobileMenuOpen
+              ? isSwipingUp
+                ? '-translate-y-4'
+                : 'translate-y-0'
+              : '-translate-y-full'
+          }`}
+          onClick={(e) => e.stopPropagation()}
         >
-          <div
-            className="w-full bg-[#071022] text-white rounded-t-3xl p-5 pb-safe animate-modal-enter max-h-[85vh] overflow-y-auto"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="w-10 h-1 bg-white/20 rounded-full mx-auto mb-4" />
-            <div className="flex items-center justify-between mb-5">
-              <BrandMark tone="light" onClick={() => handleNavigate('landing')} />
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(false)}
-                className="w-10 h-10 rounded-lg bg-white/10 flex items-center justify-center text-white cursor-pointer"
-                aria-label="إغلاق القائمة"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+          {/* Drawer Header: WAFR | وفر logo + Close (X) */}
+          <div className="flex items-center justify-between pb-4 mb-4 border-b border-white/10">
+            <BrandMark tone="light" onClick={() => handleNavigate('landing')} />
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              className="w-10 h-10 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors cursor-pointer"
+              aria-label="إغلاق القائمة"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
 
-            <div className="space-y-4">
-              {portals.length > 0 && (
-                <div>
-                  <p className="text-[11px] text-slate-400 mb-2 px-1">
-                    {authUserProfile ? 'لوحة العمل' : 'المحفظة'}
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    {portals.map((item) => {
-                      const Icon = item.icon;
-                      const active = route === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => handleNavigate(item.id)}
-                          className={`flex items-center gap-2.5 p-3 rounded-xl text-sm font-medium text-right transition-colors cursor-pointer min-h-[48px] ${
-                            active ? 'bg-[#1D63ED] text-white' : 'bg-white/[0.06] text-slate-200'
-                          }`}
-                        >
-                          <Icon className="w-4 h-4 shrink-0" strokeWidth={1.8} />
-                          <span className="truncate">{item.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
+          <div className="space-y-4">
+            {portals.length > 0 && (
+              <div>
+                <p className="text-[11px] text-slate-400 mb-2 px-1">
+                  {authUserProfile ? 'لوحة العمل' : 'المحفظة'}
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {portals.map((item) => {
+                    const Icon = item.icon;
+                    const active = route === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleNavigate(item.id)}
+                        className={`flex items-center gap-2.5 p-3 rounded-xl text-sm font-medium text-right transition-colors cursor-pointer min-h-[48px] ${
+                          active
+                            ? 'bg-[#1D63ED] text-white'
+                            : 'bg-white/[0.06] hover:bg-white/[0.1] text-slate-200'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" strokeWidth={1.8} />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {features.length > 0 && (
+              <div>
+                <p className="text-[11px] text-slate-400 mb-2 px-1">الأنظمة والأدوات</p>
+                <div className="space-y-1.5">
+                  {features.map((item) => {
+                    const Icon = item.icon;
+                    const active = route === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleNavigate(item.id)}
+                        className={`w-full flex items-center gap-3 p-3 rounded-xl text-sm font-medium transition-colors cursor-pointer min-h-[46px] ${
+                          active
+                            ? 'bg-[#1D63ED] text-white'
+                            : 'bg-white/[0.04] hover:bg-white/[0.09] text-slate-200'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" strokeWidth={1.8} />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Drawer Footer: Home & Logout neatly inside top drawer */}
+            <div className="pt-3 border-t border-white/10 space-y-2.5">
+              {(authUserProfile || customerAuthProfile) && (
+                <div className="px-3 py-2 rounded-xl bg-white/[0.05] flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-white truncate">
+                    {authUserProfile
+                      ? authUserProfile.fullName || roleLabel
+                      : customerAuthProfile?.fullName}
+                  </span>
+                  <span className="text-[#7EA9FB] shrink-0">
+                    {authUserProfile ? roleLabel : 'حساب الزبون الموحّد'}
+                  </span>
                 </div>
               )}
 
-              {features.length > 0 && (
-                <div>
-                  <p className="text-[11px] text-slate-400 mb-2 px-1">الأنظمة والأدوات</p>
-                  <div className="space-y-1">
-                    {features.map((item) => {
-                      const Icon = item.icon;
-                      const active = route === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => handleNavigate(item.id)}
-                          className={`w-full flex items-center gap-3 p-3 rounded-xl text-sm font-medium transition-colors cursor-pointer min-h-[46px] ${
-                            active ? 'bg-[#1D63ED] text-white' : 'bg-white/[0.04] text-slate-200'
-                          }`}
-                        >
-                          <Icon className="w-4 h-4 shrink-0" strokeWidth={1.8} />
-                          <span>{item.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="pt-3 border-t border-white/10 flex gap-2">
+              <div className="flex gap-2">
                 <button
                   type="button"
                   onClick={() => handleNavigate('landing')}
-                  className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-white/10 text-xs font-medium text-white cursor-pointer"
+                  className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer min-h-[44px]"
                 >
-                  <Home className="w-4 h-4" />
+                  <Home className="w-4 h-4 shrink-0" />
                   <span>الصفحة الرئيسية</span>
                 </button>
                 {authUserProfile ? (
@@ -520,9 +615,9 @@ export function AppShell({children}: {children: React.ReactNode}) {
                       setMobileMenuOpen(false);
                       void signOut();
                     }}
-                    className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-rose-500/20 text-xs font-semibold text-rose-200 cursor-pointer"
+                    className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/20 text-xs font-semibold text-rose-200 transition-colors cursor-pointer min-h-[44px]"
                   >
-                    <LogOut className="w-4 h-4" />
+                    <LogOut className="w-4 h-4 shrink-0" />
                     <span>تسجيل الخروج</span>
                   </button>
                 ) : customerAuthProfile ? (
@@ -532,26 +627,39 @@ export function AppShell({children}: {children: React.ReactNode}) {
                       setMobileMenuOpen(false);
                       void customerSignOut();
                     }}
-                    className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-rose-500/20 text-xs font-semibold text-rose-200 cursor-pointer"
+                    className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/20 text-xs font-semibold text-rose-200 transition-colors cursor-pointer min-h-[44px]"
                   >
-                    <LogOut className="w-4 h-4" />
+                    <LogOut className="w-4 h-4 shrink-0" />
                     <span>تسجيل الخروج</span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={() => handleNavigate('merchant')}
-                    className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-[#1D63ED]/25 text-xs font-semibold text-blue-200 cursor-pointer"
+                    className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-[#1D63ED]/25 hover:bg-[#1D63ED]/35 text-xs font-semibold text-blue-200 transition-colors cursor-pointer min-h-[44px]"
                   >
-                    <LogIn className="w-4 h-4" />
+                    <LogIn className="w-4 h-4 shrink-0" />
                     <span>دخول الأعمال</span>
                   </button>
                 )}
               </div>
             </div>
           </div>
+
+          {/* Bottom swipe-up handle */}
+          <div
+            className="pt-3 pb-1 flex items-center justify-center cursor-grab active:cursor-grabbing"
+            onTouchStart={(e) => {
+              e.stopPropagation();
+              handleDrawerTouchStart(e, true);
+            }}
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          >
+            <div className="w-11 h-1.5 bg-white/25 rounded-full" />
+          </div>
         </div>
-      )}
+      </div>
 
       {/* Floating Mobile-Style Push Notification Banner (Fallback / Preview) */}
       {pushBanner && (
