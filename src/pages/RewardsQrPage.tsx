@@ -170,7 +170,7 @@ export function RewardsQrPage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 pb-24 md:pb-6">
       <button
         type="button"
         onClick={() => {
@@ -200,13 +200,18 @@ export function RewardsQrPage() {
           <button
             type="button"
             disabled={rewardsRefreshing}
-            onClick={() =>
-              void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
-            }
+            onClick={() => {
+              setCategory('الكل');
+              void refreshRewards(selectedCafe.id, {
+                forceRemote: true,
+                bypassCache: true,
+                notifyOnSuccess: true,
+              });
+            }}
             className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-white hover:bg-[#EEF4FF] border border-slate-200 hover:border-[#1D63ED]/40 text-[#071022] hover:text-[#1D63ED] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-            <span>{rewardsRefreshing ? 'جارٍ التحديث...' : 'تحديث المكافآت'}</span>
+            <span>{rewardsRefreshing ? 'جارٍ المزامنة...' : 'إعادة مزامنة'}</span>
           </button>
 
           <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-white border border-slate-200 w-full sm:w-fit">
@@ -272,13 +277,18 @@ export function RewardsQrPage() {
                 <button
                   type="button"
                   disabled={rewardsRefreshing}
-                  onClick={() =>
-                    void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
-                  }
+                  onClick={() => {
+                    setCategory('الكل');
+                    void refreshRewards(selectedCafe.id, {
+                      forceRemote: true,
+                      bypassCache: true,
+                      notifyOnSuccess: true,
+                    });
+                  }}
                   className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#EEF4FF] hover:bg-[#DCE8FF] text-[#1D63ED] text-xs font-semibold cursor-pointer disabled:opacity-60"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-                  <span>إعادة التحديث الآن</span>
+                  <span>إعادة مزامنة الآن</span>
                 </button>
               </div>
             </div>

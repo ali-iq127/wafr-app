@@ -858,12 +858,16 @@ export function CustomerWalletPage() {
               type="button"
               disabled={rewardsRefreshing}
               onClick={() =>
-                void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
+                void refreshRewards(selectedCafe.id, {
+                  forceRemote: true,
+                  bypassCache: true,
+                  notifyOnSuccess: true,
+                })
               }
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#EEF4FF] hover:border-[#1D63ED]/40 text-[#071022] hover:text-[#1D63ED] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-              <span>{rewardsRefreshing ? 'جارٍ التحديث...' : 'تحديث المكافآت'}</span>
+              <span>{rewardsRefreshing ? 'جارٍ المزامنة...' : 'إعادة مزامنة'}</span>
             </button>
           </div>
         </div>
@@ -884,12 +888,16 @@ export function CustomerWalletPage() {
               type="button"
               disabled={rewardsRefreshing}
               onClick={() =>
-                void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
+                void refreshRewards(selectedCafe.id, {
+                  forceRemote: true,
+                  bypassCache: true,
+                  notifyOnSuccess: true,
+                })
               }
               className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#EEF4FF] hover:bg-[#DCE8FF] text-[#1D63ED] text-xs font-semibold cursor-pointer disabled:opacity-60"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-              <span>تحديث المكافآت الآن</span>
+              <span>إعادة مزامنة الآن</span>
             </button>
           </div>
         ) : (

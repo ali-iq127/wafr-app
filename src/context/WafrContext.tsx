@@ -275,7 +275,7 @@ interface WafrContextValue {
   rewardsRefreshing: boolean;
   refreshRewards: (
     cafeId?: string,
-    options?: {forceRemote?: boolean; notifyOnSuccess?: boolean}
+    options?: {forceRemote?: boolean; bypassCache?: boolean; notifyOnSuccess?: boolean}
   ) => Promise<void>;
   refreshFromSupabase: (customerOverride?: CustomerAuthProfile | null) => Promise<void>;
   createDemoCafeInSupabase: () => Promise<boolean>;
@@ -1864,7 +1864,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   const refreshRewards = useCallback(
     async (
       cafeId?: string,
-      options?: {forceRemote?: boolean; notifyOnSuccess?: boolean}
+      options?: {forceRemote?: boolean; bypassCache?: boolean; notifyOnSuccess?: boolean}
     ) => {
       const targetIds = cafeId
         ? [cafeId.trim()].filter(Boolean)
@@ -1876,20 +1876,38 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         const merchantsById = new Map(merchantsRef.current.map((m) => [m.id, m]));
         const result = await fetchRewardsForPublicCafesDb(targetIds, merchantsById, {
           forceRemote: options?.forceRemote !== false,
+          bypassCache: Boolean(options?.bypassCache),
         });
         const authoritativeSet = new Set(
           result.authoritativeCafeIds.map((id) => id.trim().toLowerCase())
         );
 
+        // If remote fetch completely failed and we didn't get any rows, keep existing state intact
+        if (!result.remoteSucceeded && result.rewards.length === 0) {
+          if (options?.notifyOnSuccess) {
+            notify(
+              'تعذر إعادة المزامنة حالياً',
+              'يرجى التحقق من اتصال الإنترنت والمحاولة مجدداً.',
+              'warning'
+            );
+          }
+          return;
+        }
+
+        const requestedCafeSet = new Set(targetIds.map((id) => id.trim().toLowerCase()));
         setState((prev) => {
           const nextMerchantsById = new Map(prev.merchants.map((m) => [m.id, m]));
           const byId = new Map<string, RewardItem>();
 
-          // Preserve other cafes' rewards; replace stale cached entries for cafes that returned fresh remote rows
+          // On explicit bypassCache with remoteSucceeded, strictly replace requested cafes' rewards with fresh remote rows.
+          // Otherwise preserve previously loaded items for cafes without authoritative remote results.
           prev.rewards.forEach((r) => {
             const norm = normalizeRewardItem(r, r.merchantId, nextMerchantsById);
             if (!norm) return;
             const bizKey = (norm.businessId || norm.merchantId || '').trim().toLowerCase();
+            if (options?.bypassCache && result.remoteSucceeded && requestedCafeSet.has(bizKey)) {
+              return;
+            }
             if (!authoritativeSet.has(bizKey)) {
               byId.set(norm.id, norm);
             }
@@ -1912,8 +1930,10 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
                 .length
             : result.rewards.filter((r) => r.isActive !== false).length;
           notify(
-            result.remoteSucceeded ? 'تم تحديث المكافآت' : 'تم التحقق من المكافآت',
-            count > 0 ? `${count} مكافأة مفعّلة متزامنة الآن.` : 'لا توجد مكافآت مفعّلة حالياً.',
+            result.remoteSucceeded ? 'تمت إعادة مزامنة المكافآت' : 'تم التحقق من المكافآت',
+            count > 0
+              ? `${count} مكافأة مفعّلة محمّلة مباشرة من قاعدة البيانات.`
+              : 'لا توجد مكافآت إضافية مفعّلة في قاعدة البيانات حالياً.',
             'info'
           );
         }
