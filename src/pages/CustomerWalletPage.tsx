@@ -41,7 +41,7 @@ import {QrMatrix} from '../components/QrMatrix';
 import {SafeImage} from '../components/SafeImage';
 import {CustomerAuthView} from '../components/CustomerAuthView';
 import {CustomerBusinessesHub} from '../components/CustomerBusinessesHub';
-import {rewardBelongsToCafe} from '../lib/supabaseDb';
+import {getUnifiedCafeRewards} from '../lib/supabaseDb';
 import {ActiveVoucher} from '../types/wafr';
 
 export function CustomerWalletPage() {
@@ -176,9 +176,9 @@ export function CustomerWalletPage() {
   const readyVouchers = cafeVouchers.filter((v) => v.status === 'جاهز للاستخدام');
   const customerTransactions = getCustomerTransactionsForCafe(selectedCafe.id).slice(0, 8);
   const cafeStampCards = stampCards.filter((card) => card.merchantId === selectedCafe.id);
-  const cafeActiveRewards = rewards.filter(
-    (r) => rewardBelongsToCafe(r, selectedCafe.id, selectedCafe.name) && r.isActive !== false
-  );
+  const cafeRewardsResult = getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
+  const cafeActiveRewards = cafeRewardsResult.unifiedRewards;
+  const primaryGoalReward = cafeRewardsResult.primaryGoalReward;
   const cafePointRewards = cafeActiveRewards.filter((r) => (r.rewardMode || 'points') === 'points');
   const cafeVoucherRewards = cafeActiveRewards.filter((r) => r.rewardMode === 'voucher');
 
@@ -238,7 +238,12 @@ export function CustomerWalletPage() {
   };
 
   const pointsValueIqd = calculatePointsValueIqd(cafePoints);
-  const rewardTargetPoints = VOUCHER_TARGET_POINTS;
+  const rewardTargetPoints =
+    primaryGoalReward && primaryGoalReward.pointsCost > 0
+      ? primaryGoalReward.pointsCost
+      : VOUCHER_TARGET_POINTS;
+  const rewardGoalTitle = primaryGoalReward?.title || selectedCafe.rewardTitle;
+  const rewardGoalImage = primaryGoalReward?.imageUrl || selectedCafe.rewardImageUrl;
   const pointsRemainingForNextVoucher = Math.max(0, rewardTargetPoints - cafePoints);
   const readyVoucherCountFromPoints = Math.floor(cafePoints / rewardTargetPoints);
   const isVoucherGoalReady = cafePoints >= rewardTargetPoints;
@@ -468,8 +473,8 @@ export function CustomerWalletPage() {
             <div className="flex items-start gap-3.5">
               <div className="w-14 h-14 rounded-xl overflow-hidden border border-white/20 bg-white/10 shrink-0">
                 <SafeImage
-                  src={selectedCafe.rewardImageUrl}
-                  alt={selectedCafe.rewardTitle}
+                  src={rewardGoalImage}
+                  alt={rewardGoalTitle}
                   fallbackIcon="gift"
                   compact
                   className="w-full h-full object-cover"
@@ -478,7 +483,7 @@ export function CustomerWalletPage() {
               <div className="flex-1 min-w-0 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-blue-100 font-medium tabular-nums truncate">
-                    الهدف القادم: <strong className="text-white">{selectedCafe.rewardTitle}</strong>{' '}
+                    الهدف القادم: <strong className="text-white">{rewardGoalTitle}</strong>{' '}
                     عند {rewardTargetPoints.toLocaleString('en-US')} نقطة
                   </span>
                   <span className="tabular-nums font-semibold shrink-0 text-white" dir="ltr">
@@ -517,7 +522,11 @@ export function CustomerWalletPage() {
                     <button
                       type="button"
                       onClick={() => {
-                        void redeemMerchantPointsVoucher(selectedCafe.id).then((v) => {
+                        const action =
+                          primaryGoalReward && !primaryGoalReward.id.startsWith('primary-goal:')
+                            ? redeemReward(primaryGoalReward.id, selectedCafe.id)
+                            : redeemMerchantPointsVoucher(selectedCafe.id);
+                        void action.then((v) => {
                           if (v) setIssuedVoucherModal(v);
                         });
                       }}
@@ -936,7 +945,10 @@ export function CustomerWalletPage() {
                           <button
                             type="button"
                             onClick={() => {
-                              void redeemReward(reward.id, selectedCafe.id).then((v) => {
+                              const action = reward.id.startsWith('primary-goal:')
+                                ? redeemMerchantPointsVoucher(selectedCafe.id)
+                                : redeemReward(reward.id, selectedCafe.id);
+                              void action.then((v) => {
                                 if (v) setIssuedVoucherModal(v);
                               });
                             }}

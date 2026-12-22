@@ -63,7 +63,7 @@ export interface SubscriptionPlan {
 
 export type TransactionType = 'كسب نقاط' | 'ختم جديد' | 'استبدال مكافأة' | 'مكافأة ترحيبية' | 'تعديل يدوي';
 
-export type RewardCategory = 'الكل' | 'مشروبات' | 'مأكولات' | 'خصومات' | 'خدمات';
+export type RewardCategory = 'الكل' | 'مشروبات' | 'مأكولات' | 'خصومات' | 'خدمات' | 'أخرى' | (string & {});
 
 export interface CustomerProfile {
   id: string;
@@ -162,7 +162,7 @@ export interface RewardItem {
   merchantName: string;
   title: string;
   description: string;
-  category: Exclude<RewardCategory, 'الكل'>;
+  category: string;
   rewardMode?: RewardMode;
   pointsCost: number;
   stampsCost?: number;

@@ -4,10 +4,18 @@ import {useWafr} from '../context/WafrContext';
 import {QrMatrix} from '../components/QrMatrix';
 import {SafeImage} from '../components/SafeImage';
 import {CustomerAuthView} from '../components/CustomerAuthView';
-import {rewardBelongsToCafe} from '../lib/supabaseDb';
+import {VOUCHER_TARGET_POINTS} from '../data/demoData';
+import {getUnifiedCafeRewards} from '../lib/supabaseDb';
 import {ActiveVoucher, RewardCategory} from '../types/wafr';
 
-const CATEGORIES: RewardCategory[] = ['الكل', 'مشروبات', 'مأكولات', 'خصومات', 'خدمات'];
+const BASE_CATEGORIES: RewardCategory[] = [
+  'الكل',
+  'مشروبات',
+  'مأكولات',
+  'خصومات',
+  'خدمات',
+  'أخرى',
+];
 
 export function RewardsQrPage() {
   const {
@@ -23,6 +31,7 @@ export function RewardsQrPage() {
     rewardsSubView: view,
     setRewardsSubView: setView,
     redeemReward,
+    redeemMerchantPointsVoucher,
     setRoute,
     notify,
   } = useWafr();
@@ -103,16 +112,41 @@ export function RewardsQrPage() {
     cafeCustomer?.memberCode ||
     `WFR-${(selectedCafe.shortCode || 'USR').slice(0, 3)}-${(customerAuthProfile.phone || customerAuthProfile.id).slice(-4).toUpperCase()}`;
   const cafeVouchers = getCustomerVouchersForCafe(selectedCafe.id);
-  const cafeRewards = rewards.filter(
-    (r) => rewardBelongsToCafe(r, selectedCafe.id, selectedCafe.name) && r.isActive !== false
+  const cafeRewardsResult = getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
+  const {
+    rawCount,
+    matchedBusinessRewards,
+    activeRewards,
+    unifiedRewards: cafeRewards,
+    primaryGoalReward,
+  } = cafeRewardsResult;
+  const businessCount = matchedBusinessRewards.length;
+  const activeCount = activeRewards.length;
+
+  const extraCategories = Array.from(
+    new Set(
+      cafeRewards
+        .map((r) => String(r.category || '').trim())
+        .filter((cat) => Boolean(cat) && !BASE_CATEGORIES.includes(cat))
+    )
   );
+  const availableCategories: RewardCategory[] = [...BASE_CATEGORIES, ...extraCategories];
 
   const formattedTimer = `${String(Math.floor(countdown / 60)).padStart(2, '0')}:${String(
     countdown % 60
   ).padStart(2, '0')}`;
 
-  const filteredRewards =
-    category === 'الكل' ? cafeRewards : cafeRewards.filter((r) => r.category === category);
+  const normalizedCategory = String(category || 'الكل').trim().toLowerCase();
+  const isAllCategory =
+    !normalizedCategory || normalizedCategory === 'الكل' || normalizedCategory === 'all';
+
+  const filteredRewards = isAllCategory
+    ? cafeRewards
+    : cafeRewards.filter((r) => {
+        const rewardCategory = String(r.category || '').trim().toLowerCase();
+        if (!rewardCategory) return normalizedCategory === 'أخرى';
+        return rewardCategory === normalizedCategory;
+      });
 
   const handleCopy = async (text: string, label: string) => {
     try {
@@ -126,7 +160,9 @@ export function RewardsQrPage() {
   };
 
   const handleRedeem = async (rewardId: string) => {
-    const voucher = await redeemReward(rewardId, selectedCafe.id);
+    const voucher = rewardId.startsWith('primary-goal:')
+      ? await redeemMerchantPointsVoucher(selectedCafe.id)
+      : await redeemReward(rewardId, selectedCafe.id);
     if (voucher) {
       setCountdown(180);
       setActivePass(voucher);
@@ -198,7 +234,7 @@ export function RewardsQrPage() {
       {view === 'catalog' && (
         <div className="block w-full space-y-5">
           <div className="flex flex-wrap items-center gap-1.5">
-            {CATEGORIES.map((cat) => (
+            {availableCategories.map((cat) => (
               <button
                 key={cat}
                 type="button"
@@ -219,19 +255,32 @@ export function RewardsQrPage() {
               <p className="text-sm text-slate-600">
                 {rewardsRefreshing
                   ? `جارٍ تحميل مكافآت ${selectedCafe.name}...`
-                  : `لا توجد مكافآت مفعّلة حالياً في هذا التصنيف لدى ${selectedCafe.name}.`}
+                  : isAllCategory
+                    ? `لا توجد مكافآت مفعّلة حالياً لدى ${selectedCafe.name}.`
+                    : `لا توجد مكافآت مفعّلة حالياً في تصنيف "${category}" لدى ${selectedCafe.name}.`}
               </p>
-              <button
-                type="button"
-                disabled={rewardsRefreshing}
-                onClick={() =>
-                  void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
-                }
-                className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#EEF4FF] hover:bg-[#DCE8FF] text-[#1D63ED] text-xs font-semibold cursor-pointer disabled:opacity-60"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-                <span>إعادة التحديث الآن</span>
-              </button>
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                {!isAllCategory && (
+                  <button
+                    type="button"
+                    onClick={() => setCategory('الكل')}
+                    className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#071022] hover:bg-[#0F2144] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    عرض الكل ({cafeRewards.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={rewardsRefreshing}
+                  onClick={() =>
+                    void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
+                  }
+                  className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#EEF4FF] hover:bg-[#DCE8FF] text-[#1D63ED] text-xs font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
+                  <span>إعادة التحديث الآن</span>
+                </button>
+              </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
@@ -264,7 +313,7 @@ export function RewardsQrPage() {
                     <div className="p-5 flex-1 flex flex-col justify-between gap-4">
                       <div>
                         <p className="text-xs text-slate-500">
-                          {selectedCafe.name} · {reward.category}
+                          {selectedCafe.name} · {reward.category?.trim() || 'أخرى'}
                         </p>
                         <h3 className="text-base font-bold text-[#071022] mt-1">{reward.title}</h3>
                         <p className="text-xs text-slate-600 leading-relaxed mt-2">
@@ -312,6 +361,19 @@ export function RewardsQrPage() {
               })}
             </div>
           )}
+
+          {/* Temporary dev diagnostic bar to inspect reward filtering counts */}
+          <div
+            className="rounded-xl border border-dashed border-slate-300 bg-slate-50/90 px-3.5 py-2 text-[11px] font-mono text-slate-600 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums"
+            dir="ltr"
+          >
+            <span>rawCount: {rawCount}</span>
+            <span>businessCount: {businessCount}</span>
+            <span>activeCount: {activeCount}</span>
+            <span>primaryGoal: {primaryGoalReward ? 1 : 0}</span>
+            <span>shownCount: {filteredRewards.length}</span>
+            <span>category: {category}</span>
+          </div>
         </div>
       )}
 

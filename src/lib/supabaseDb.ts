@@ -1675,16 +1675,97 @@ export function rewardBelongsToCafe(
   return Boolean(targetName && rewardName && rewardName === targetName);
 }
 
+export function isRewardActive(reward: Pick<RewardItem, 'isActive'> | null | undefined): boolean {
+  return Boolean(reward) && reward?.isActive !== false;
+}
+
+export interface UnifiedCafeRewardsResult {
+  rawCount: number;
+  matchedBusinessRewards: RewardItem[];
+  activeRewards: RewardItem[];
+  unifiedRewards: RewardItem[];
+  primaryGoalReward: RewardItem | null;
+  hasMerchantPrimaryGoal: boolean;
+}
+
+/**
+ * Single unified reward selector shared between the customer wallet "الهدف القادم" card
+ * and the "مكافآت وقسائم" screen. Never excludes a reward due to empty or non-matching branchId
+ * as long as businessId/merchantId/cafe_id matches the business and isActive !== false.
+ */
+export function getUnifiedCafeRewards(
+  allRewards: RewardItem[],
+  cafe: Pick<Merchant, 'id' | 'name' | 'rewardTitle' | 'rewardImageUrl'>,
+  primaryTargetPoints = 500
+): UnifiedCafeRewardsResult {
+  const safeAll = Array.isArray(allRewards) ? allRewards : [];
+  const rawCount = safeAll.length;
+  const matchedBusinessRewards = safeAll.filter((r) =>
+    rewardBelongsToCafe(r, cafe.id, cafe.name)
+  );
+  const activeRewards = matchedBusinessRewards.filter(isRewardActive);
+
+  const primaryTitle = String(cafe.rewardTitle || '').trim();
+  const hasMerchantPrimaryGoal = primaryTitle.length > 0;
+  const normalizedPrimaryTitle = primaryTitle.toLowerCase();
+
+  const matchingRealPrimary = hasMerchantPrimaryGoal
+    ? activeRewards.find(
+        (r) =>
+          (r.rewardMode || 'points') === 'points' &&
+          r.title.trim().toLowerCase() === normalizedPrimaryTitle
+      ) ?? null
+    : null;
+
+  let primaryGoalReward: RewardItem | null = matchingRealPrimary;
+  const unifiedRewards: RewardItem[] = [...activeRewards];
+
+  if (hasMerchantPrimaryGoal && !matchingRealPrimary) {
+    const synthesizedPrimary: RewardItem = {
+      id: `primary-goal:${cafe.id}`,
+      merchantId: cafe.id,
+      businessId: cafe.id,
+      branchId: null,
+      merchantName: cafe.name,
+      title: primaryTitle,
+      description: `مكافأتك الأساسية داخل ${cafe.name} عند جمع ${primaryTargetPoints.toLocaleString('en-US')} نقطة.`,
+      category: 'أخرى',
+      rewardMode: 'points',
+      pointsCost: primaryTargetPoints,
+      valueIqd: 5000,
+      stockLeft: 99,
+      validDays: 30,
+      isActive: true,
+      imageUrl: cafe.rewardImageUrl,
+    };
+    primaryGoalReward = synthesizedPrimary;
+    unifiedRewards.unshift(synthesizedPrimary);
+  } else if (!primaryGoalReward) {
+    primaryGoalReward =
+      activeRewards.find((r) => (r.rewardMode || 'points') === 'points') ?? null;
+  }
+
+  return {
+    rawCount,
+    matchedBusinessRewards,
+    activeRewards,
+    unifiedRewards,
+    primaryGoalReward,
+    hasMerchantPrimaryGoal,
+  };
+}
+
 function normalizeRewardMode(raw?: string | null): RewardMode {
   const val = String(raw || '').trim().toLowerCase();
   return val === 'voucher' || val === 'stamp' || val === 'stamps' ? 'voucher' : 'points';
 }
 
 function normalizeRewardCategory(raw?: string | null): RewardItem['category'] {
-  const valid: RewardItem['category'][] = ['مشروبات', 'مأكولات', 'خصومات', 'خدمات'];
-  return valid.includes(raw as RewardItem['category'])
-    ? (raw as RewardItem['category'])
-    : 'مشروبات';
+  const cleaned = String(raw ?? '').trim();
+  if (!cleaned || cleaned === 'الكل' || cleaned.toLowerCase() === 'all') {
+    return 'أخرى';
+  }
+  return cleaned;
 }
 
 export function normalizeRewardItem(
@@ -1728,7 +1809,7 @@ export function normalizeRewardItem(
     title,
     description:
       rawDesc || `مكافأة خاصة من ${merchant?.name || 'النشاط التجاري'} قابلة للاستبدال الفوري.`,
-    category: normalizeRewardCategory(String(row.category || 'مشروبات')),
+    category: normalizeRewardCategory(typeof row.category === 'string' ? row.category : ''),
     rewardMode: mode,
     pointsCost: mode === 'points' ? rawPoints : 0,
     stampsCost: mode === 'voucher' && rawStamps > 0 ? rawStamps : undefined,
