@@ -1876,18 +1876,59 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       setRewardsRefreshing(true);
       try {
         const merchantsById = new Map(merchantsRef.current.map((m) => [m.id, m]));
-        const result = await fetchRewardsForPublicCafesDb(targetIds, merchantsById, {
-          forceRemote: options?.forceRemote !== false,
-          bypassCache: Boolean(options?.bypassCache),
-        });
+        const [freshCafes, result] = await Promise.all([
+          fetchPublicCafesDb().catch(() => [] as Merchant[]),
+          fetchRewardsForPublicCafesDb(targetIds, merchantsById, {
+            forceRemote: options?.forceRemote !== false,
+            bypassCache: Boolean(options?.bypassCache),
+          }),
+        ]);
         const authoritativeSet = new Set(
           result.authoritativeCafeIds.map((id) => id.trim().toLowerCase())
         );
+
+        const mergeMerchants = (prevMerchants: Merchant[]): Merchant[] => {
+          if (freshCafes.length === 0) return prevMerchants;
+          const byCafeId = new Map(prevMerchants.map((m) => [m.id, m]));
+          let changed = false;
+          freshCafes.forEach((cafe) => {
+            const existing = byCafeId.get(cafe.id);
+            if (!existing) {
+              byCafeId.set(cafe.id, cafe);
+              changed = true;
+            } else {
+              const resolvedCity = normalizeIraqiGovernorate(cafe.city || existing.city);
+              if (
+                resolvedCity !== existing.city ||
+                cafe.rewardTitle !== existing.rewardTitle ||
+                cafe.rewardImageUrl !== existing.rewardImageUrl ||
+                cafe.name !== existing.name ||
+                cafe.status !== existing.status
+              ) {
+                byCafeId.set(cafe.id, {
+                  ...existing,
+                  ...cafe,
+                  city: resolvedCity,
+                  ownerName: existing.ownerName ?? cafe.ownerName,
+                  ownerPhone: existing.ownerPhone ?? cafe.ownerPhone,
+                });
+                changed = true;
+              }
+            }
+          });
+          return changed ? Array.from(byCafeId.values()) : prevMerchants;
+        };
 
         // Keep existing list intact whenever remote sync failed; expose the REAL error code/reason
         if (!result.remoteSucceeded && result.rewards.length === 0) {
           const realErr = result.error || 'تعذر الوصول إلى جدول المكافآت حالياً.';
           setLastRewardsSyncError(realErr);
+          if (freshCafes.length > 0) {
+            setState((prev) => ({
+              ...prev,
+              merchants: mergeMerchants(prev.merchants),
+            }));
+          }
           if (options?.notifyOnSuccess) {
             notify('تعذر إعادة مزامنة المكافآت', `أبقينا القائمة الحالية. السبب: ${realErr}`, 'warning');
           }
@@ -1898,7 +1939,8 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
         const requestedCafeSet = new Set(targetIds.map((id) => id.trim().toLowerCase()));
         setState((prev) => {
-          const nextMerchantsById = new Map(prev.merchants.map((m) => [m.id, m]));
+          const nextMerchants = mergeMerchants(prev.merchants);
+          const nextMerchantsById = new Map(nextMerchants.map((m) => [m.id, m]));
           const byId = new Map<string, RewardItem>();
 
           // Preserve existing items if a remote error occurred or a cafe had no authoritative remote data.
@@ -1924,6 +1966,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
           return {
             ...prev,
+            merchants: nextMerchants,
             rewards: Array.from(byId.values()),
           };
         });
@@ -1935,13 +1978,15 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
             : result.rewards.filter((r) => r.isActive !== false).length;
           if (result.error) {
             notify(
-              'مزامنة جزئية للمكافآت',
-              `تم الاحتفاظ بـ ${count} مكافأة · تنبيه: ${result.error}`,
+              result.remoteSucceeded ? 'مزامنة جزئية للمكافآت' : 'تعذر مزامنة المكافآت من الخادم',
+              result.remoteSucceeded
+                ? `تم الاحتفاظ بـ ${count} مكافأة · تنبيه: ${result.error}`
+                : `تم الاحتفاظ بالقائمة الحالية (${count} مكافأة) · السبب: ${result.error}`,
               'warning'
             );
           } else {
             notify(
-              result.remoteSucceeded ? 'تمت إعادة مزامنة المكافآت' : 'تم التحقق من المكافآت',
+              result.remoteSucceeded ? 'تمت إعادة مزامنة المكافآت والنشاط' : 'تم التحقق من المكافآت',
               count > 0
                 ? `${count} مكافأة مفعّلة محمّلة مباشرة من قاعدة البيانات.`
                 : 'لا توجد مكافآت إضافية مفعّلة في قاعدة البيانات حالياً.',
@@ -3859,7 +3904,11 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         ],
       }));
 
-      notify('تمت إضافة المكافأة للكتالوج بنجاح', `${cleanedTitle} · ${merchant.name}`, 'success');
+      if (saveResult.syncWarning) {
+        notify('حُفظت محلياً فقط (تحتاج مزامنة قاعدة البيانات)', saveResult.syncWarning, 'warning');
+      } else {
+        notify('تمت إضافة المكافأة للكتالوج بنجاح', `${cleanedTitle} · ${merchant.name}`, 'success');
+      }
       return {ok: true, reward: finalReward};
     },
     [authUserProfile?.cafeId, authUserProfile?.role, notify, state.merchants, state.rewards]
@@ -3950,7 +3999,11 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         rewards: prev.rewards.map((r) => (r.id === rewardId ? updatedReward : r)),
       }));
 
-      notify('تم تحديث المكافأة بنجاح', cleanedTitle, 'success');
+      if (saveResult.syncWarning) {
+        notify('حُفظ التعديل محلياً فقط', saveResult.syncWarning, 'warning');
+      } else {
+        notify('تم تحديث المكافأة بنجاح', cleanedTitle, 'success');
+      }
       return {ok: true};
     },
     [authUserProfile?.cafeId, authUserProfile?.role, notify, state.rewards]

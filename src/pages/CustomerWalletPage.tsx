@@ -60,6 +60,7 @@ export function CustomerWalletPage() {
     stampCards,
     rewards,
     rewardsRefreshing,
+    lastRewardsSyncError,
     refreshRewards,
     claimCodes,
     addStampToCard,
@@ -138,6 +139,38 @@ export function CustomerWalletPage() {
     };
   }, [birthdayFocusRequest, clearBirthdayFocusRequest, setSelectedCustomerCafeId]);
 
+  const cafeRewardsResultPre = selectedCafe
+    ? getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS)
+    : null;
+  const walletDebugSignature = cafeRewardsResultPre
+    ? `${selectedCafe?.id}|${cafeRewardsResultPre.rawCount}|${cafeRewardsResultPre.mergedEntries
+        .map(({reward, source}) => `${source}:${reward.id}`)
+        .join(',')}`
+    : '';
+
+  useEffect(() => {
+    if (!selectedCafe || !cafeRewardsResultPre) return;
+    console.info('[WAFR Rewards Debug][CustomerWalletPage]', {
+      cafeId: selectedCafe.id,
+      cafeName: selectedCafe.name,
+      rawCount: cafeRewardsResultPre.rawCount,
+      businessCount: cafeRewardsResultPre.matchedBusinessRewards.length,
+      activeCount: cafeRewardsResultPre.activeRewards.length,
+      catalogCount: cafeRewardsResultPre.catalogCount,
+      primaryCount: cafeRewardsResultPre.primaryCount,
+      mergedCount: cafeRewardsResultPre.mergedCount,
+      items: cafeRewardsResultPre.mergedEntries.map(({reward, source}) => ({
+        id: reward.id,
+        title: reward.title,
+        source,
+        branchId: reward.branchId ?? null,
+        category: reward.category,
+        isActive: reward.isActive,
+      })),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [walletDebugSignature]);
+
   if (authLoading) {
     return (
       <div className="min-h-[360px] flex flex-col items-center justify-center gap-3 text-[#071022]">
@@ -176,9 +209,22 @@ export function CustomerWalletPage() {
   const readyVouchers = cafeVouchers.filter((v) => v.status === 'جاهز للاستخدام');
   const customerTransactions = getCustomerTransactionsForCafe(selectedCafe.id).slice(0, 8);
   const cafeStampCards = stampCards.filter((card) => card.merchantId === selectedCafe.id);
-  const cafeRewardsResult = getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
-  const cafeActiveRewards = cafeRewardsResult.unifiedRewards;
-  const primaryGoalReward = cafeRewardsResult.primaryGoalReward;
+  const cafeRewardsResult =
+    cafeRewardsResultPre ?? getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
+  const {
+    rawCount,
+    matchedBusinessRewards,
+    activeRewards,
+    mergedEntries,
+    mergedRewards: cafeActiveRewards,
+    sourceById,
+    catalogCount,
+    primaryCount,
+    mergedCount,
+    primaryGoalReward,
+  } = cafeRewardsResult;
+  const businessCount = matchedBusinessRewards.length;
+  const activeCount = activeRewards.length;
   const cafePointRewards = cafeActiveRewards.filter((r) => (r.rewardMode || 'points') === 'points');
   const cafeVoucherRewards = cafeActiveRewards.filter((r) => r.rewardMode === 'voucher');
 
@@ -872,6 +918,18 @@ export function CustomerWalletPage() {
           </div>
         </div>
 
+        {lastRewardsSyncError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 space-y-1"
+          >
+            <p className="font-bold">تعذر تحديث كتالوج المكافآت من الخادم — تم الاحتفاظ بالقائمة الحالية</p>
+            <p className="font-mono text-[11px] text-amber-800 break-all" dir="ltr">
+              {lastRewardsSyncError}
+            </p>
+          </div>
+        )}
+
         {cafeActiveRewards.length === 0 ? (
           <div className="rounded-xl bg-[#F8FAFC] border border-dashed border-slate-200 p-8 text-center space-y-2.5">
             <Gift className="w-7 h-7 text-slate-300 mx-auto" />
@@ -913,6 +971,7 @@ export function CustomerWalletPage() {
                     const rewardPoints = Math.max(0, Number(reward.pointsCost) || 0);
                     const customerPointsNum = Number(cafePoints) || 0;
                     const canAfford = customerPointsNum >= rewardPoints;
+                    const itemSource = sourceById[reward.id] || 'catalog';
                     return (
                       <article
                         key={reward.id}
@@ -935,6 +994,15 @@ export function CustomerWalletPage() {
                               }`}
                             >
                               {canAfford ? 'جاهزة' : 'غير متاحة لعدم كفاية الرصيد'}
+                            </span>
+                            <span
+                              className={`absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-xs ${
+                                itemSource === 'primary'
+                                  ? 'bg-[#071022]/85 text-blue-200'
+                                  : 'bg-[#1D63ED]/90 text-white'
+                              }`}
+                            >
+                              {itemSource === 'primary' ? 'المكافأة الرئيسية' : 'كتالوج المكافآت'}
                             </span>
                           </div>
                           <div className="p-4 space-y-1.5">
@@ -1045,6 +1113,29 @@ export function CustomerWalletPage() {
             )}
           </>
         )}
+        {/* Temporary dev diagnostic bar to inspect merged reward counts & sources */}
+        <div
+          className="rounded-xl border border-dashed border-slate-300 bg-slate-50/90 px-3.5 py-2 text-[11px] font-mono text-slate-600 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums"
+          dir="ltr"
+        >
+          <span>rawCount: {rawCount}</span>
+          <span>businessCount: {businessCount}</span>
+          <span>activeCount: {activeCount}</span>
+          <span>catalogCount: {catalogCount}</span>
+          <span>primaryCount: {primaryCount}</span>
+          <span>mergedCount: {mergedCount}</span>
+          {mergedEntries.length > 0 && (
+            <span className="w-full text-slate-500 break-words">
+              sources:{' '}
+              {mergedEntries
+                .map(({reward, source}) => `[${source}] ${reward.title}`)
+                .join(' | ')}
+            </span>
+          )}
+          {lastRewardsSyncError && (
+            <span className="text-red-600 break-all w-full">syncError: {lastRewardsSyncError}</span>
+          )}
+        </div>
       </section>
 
       {/* Stamp Cards for THIS business only */}

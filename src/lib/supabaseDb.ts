@@ -1441,8 +1441,11 @@ function isMissingTableError(error: {code?: string; message?: string} | null | u
   if (!error) return false;
   return (
     error.code === 'PGRST205' ||
+    error.code === 'PGRST125' ||
     error.code === '42P01' ||
-    /could not find the table|does not exist/i.test(error.message || '')
+    /could not find the table|does not exist|invalid path specified in request url/i.test(
+      error.message || ''
+    )
   );
 }
 
@@ -1683,19 +1686,36 @@ export function isRewardActive(reward: Pick<RewardItem, 'isActive'> | null | und
   return Boolean(reward) && reward?.isActive !== false;
 }
 
+export type RewardSourceTag = 'catalog' | 'primary';
+
+export interface MergedRewardEntry {
+  reward: RewardItem;
+  source: RewardSourceTag;
+}
+
 export interface UnifiedCafeRewardsResult {
   rawCount: number;
   matchedBusinessRewards: RewardItem[];
   activeRewards: RewardItem[];
+  catalogRewards: RewardItem[];
+  primaryReward: RewardItem | null;
+  mergedEntries: MergedRewardEntry[];
+  mergedRewards: RewardItem[];
   unifiedRewards: RewardItem[];
+  sourceById: Record<string, RewardSourceTag>;
+  catalogCount: number;
+  primaryCount: number;
+  mergedCount: number;
   primaryGoalReward: RewardItem | null;
   hasMerchantPrimaryGoal: boolean;
 }
 
 /**
- * Single unified reward selector shared between the customer wallet "الهدف القادم" card
- * and the "مكافآت وقسائم" screen. Never excludes a reward due to empty or non-matching branchId
- * as long as businessId/merchantId/cafe_id matches the business and isActive !== false.
+ * Single unified reward selector shared between the customer wallet "الهدف القادم" card,
+ * the "المكافآت و QR" tab, and the "مكافآت وقسائم" screen.
+ * - Never drops a reward due to empty/null or non-matching branchId as long as business matches and isActive !== false.
+ * - Never lets the business primary reward replace or block the multi-reward catalog.
+ * - Merges catalog + primary strictly deduplicated by `id` ONLY, tagging each entry with its source.
  */
 export function getUnifiedCafeRewards(
   allRewards: RewardItem[],
@@ -1709,51 +1729,77 @@ export function getUnifiedCafeRewards(
   );
   const activeRewards = matchedBusinessRewards.filter(isRewardActive);
 
+  // Deduplicate strictly by id ONLY (never by title, category, or branchId)
+  const mergedById = new Map<string, MergedRewardEntry>();
+  const catalogRewards: RewardItem[] = [];
+  activeRewards.forEach((reward) => {
+    const idKey = String(reward.id || '').trim().toLowerCase();
+    if (!idKey || mergedById.has(idKey)) return;
+    mergedById.set(idKey, {reward, source: 'catalog'});
+    catalogRewards.push(reward);
+  });
+
   const primaryTitle = String(cafe.rewardTitle || '').trim();
   const hasMerchantPrimaryGoal = primaryTitle.length > 0;
-  const normalizedPrimaryTitle = primaryTitle.toLowerCase();
-
-  const matchingRealPrimary = hasMerchantPrimaryGoal
-    ? activeRewards.find(
-        (r) =>
-          (r.rewardMode || 'points') === 'points' &&
-          r.title.trim().toLowerCase() === normalizedPrimaryTitle
-      ) ?? null
+  const primaryId = `primary-goal:${cafe.id}`;
+  const primaryReward: RewardItem | null = hasMerchantPrimaryGoal
+    ? {
+        id: primaryId,
+        merchantId: cafe.id,
+        businessId: cafe.id,
+        branchId: null,
+        merchantName: cafe.name,
+        title: primaryTitle,
+        description: `مكافأتك الأساسية داخل ${cafe.name} عند جمع ${primaryTargetPoints.toLocaleString('en-US')} نقطة.`,
+        category: 'أخرى',
+        rewardMode: 'points',
+        pointsCost: primaryTargetPoints,
+        valueIqd: 5000,
+        stockLeft: 99,
+        validDays: 30,
+        isActive: true,
+        imageUrl: cafe.rewardImageUrl,
+      }
     : null;
 
-  let primaryGoalReward: RewardItem | null = matchingRealPrimary;
-  const unifiedRewards: RewardItem[] = [...activeRewards];
-
-  if (hasMerchantPrimaryGoal && !matchingRealPrimary) {
-    const synthesizedPrimary: RewardItem = {
-      id: `primary-goal:${cafe.id}`,
-      merchantId: cafe.id,
-      businessId: cafe.id,
-      branchId: null,
-      merchantName: cafe.name,
-      title: primaryTitle,
-      description: `مكافأتك الأساسية داخل ${cafe.name} عند جمع ${primaryTargetPoints.toLocaleString('en-US')} نقطة.`,
-      category: 'أخرى',
-      rewardMode: 'points',
-      pointsCost: primaryTargetPoints,
-      valueIqd: 5000,
-      stockLeft: 99,
-      validDays: 30,
-      isActive: true,
-      imageUrl: cafe.rewardImageUrl,
-    };
-    primaryGoalReward = synthesizedPrimary;
-    unifiedRewards.unshift(synthesizedPrimary);
-  } else if (!primaryGoalReward) {
-    primaryGoalReward =
-      activeRewards.find((r) => (r.rewardMode || 'points') === 'points') ?? null;
+  // Include primary reward in merged list ONLY if its id is not already present (never replaces catalog items)
+  if (primaryReward) {
+    const primaryIdKey = primaryReward.id.trim().toLowerCase();
+    if (!mergedById.has(primaryIdKey)) {
+      mergedById.set(primaryIdKey, {reward: primaryReward, source: 'primary'});
+    }
   }
+
+  const mergedEntries = Array.from(mergedById.values());
+  const mergedRewards = mergedEntries.map((entry) => entry.reward);
+  const sourceById: Record<string, RewardSourceTag> = {};
+  let catalogCount = 0;
+  let primaryCount = 0;
+  mergedEntries.forEach(({reward, source}) => {
+    sourceById[reward.id] = source;
+    if (source === 'catalog') catalogCount += 1;
+    else primaryCount += 1;
+  });
+
+  // Keep "الهدف القادم" strictly separated from the full catalog list
+  const primaryGoalReward: RewardItem | null =
+    primaryReward ??
+    catalogRewards.find((r) => (r.rewardMode || 'points') === 'points') ??
+    null;
 
   return {
     rawCount,
     matchedBusinessRewards,
     activeRewards,
-    unifiedRewards,
+    catalogRewards,
+    primaryReward,
+    mergedEntries,
+    mergedRewards,
+    unifiedRewards: mergedRewards,
+    sourceById,
+    catalogCount,
+    primaryCount,
+    mergedCount: mergedEntries.length,
     primaryGoalReward,
     hasMerchantPrimaryGoal,
   };
@@ -1931,11 +1977,21 @@ function formatSupabaseOrHttpError(
   err: {code?: string; message?: string; details?: string; hint?: string} | null | undefined,
   status?: number
 ): string {
+  const inferredStatus =
+    typeof status === 'number' && status >= 400
+      ? status
+      : err?.code === 'PGRST205' || err?.code === 'PGRST125'
+        ? 404
+        : err?.code === '42703' || err?.code === 'PGRST204'
+          ? 400
+          : err?.code === '42501'
+            ? 403
+            : undefined;
   const parts: string[] = [];
-  if (typeof status === 'number' && status >= 400) parts.push(`HTTP ${status}`);
+  if (inferredStatus) parts.push(`HTTP ${inferredStatus}`);
   if (err?.code) parts.push(err.code);
   if (err?.message) parts.push(err.message);
-  return parts.join(' — ') || (status ? `HTTP ${status}` : 'خطأ غير معروف');
+  return parts.join(' — ') || 'خطأ غير معروف';
 }
 
 async function fetchRestJsonSafe(
@@ -2020,6 +2076,8 @@ export async function fetchRewardsForPublicCafesDb(
   let jsonRowsMatched = 0;
   let tableError: string | undefined;
   let jsonError: string | undefined;
+  let tableSchemaError: string | undefined;
+  let jsonSchemaError: string | undefined;
   let httpStatus: number | undefined;
 
   const pushRemoteReward = (item: RewardItem) => {
@@ -2102,29 +2160,40 @@ export async function fetchRewardsForPublicCafesDb(
       ingestTableRows(tableRes.data as DbRewardRow[]);
     } else if (tableRes.error) {
       if (typeof tableRes.status === 'number') httpStatus = tableRes.status;
+      const formatted = formatSupabaseOrHttpError(tableRes.error, tableRes.status);
       if (isMissingTableError(tableRes.error)) {
         rewardsTableAvailable = false;
+        tableSchemaError = formatted;
+        if (!httpStatus) httpStatus = 404;
       } else {
-        tableError = formatSupabaseOrHttpError(tableRes.error, tableRes.status);
+        tableError = formatted;
         console.warn('[WAFR DB] Customer rewards table read failed:', tableError);
       }
+    } else if (rewardsTableAvailable === false) {
+      tableSchemaError = 'HTTP 404 — PGRST205 — جدول public.rewards غير موجود في قاعدة البيانات.';
+      if (!httpStatus) httpStatus = 404;
     }
 
     if (jsonRes.error) {
       if (typeof jsonRes.status === 'number' && !httpStatus) httpStatus = jsonRes.status;
+      const formatted = formatSupabaseOrHttpError(jsonRes.error, jsonRes.status);
       const missingCol = extractMissingSchemaColumn(jsonRes.error);
       if (missingCol === 'rewards_catalog') {
         missingCafeColumns.add('rewards_catalog');
+        jsonSchemaError = formatted;
+        if (!httpStatus) httpStatus = 400;
       } else {
-        jsonError = formatSupabaseOrHttpError(jsonRes.error, jsonRes.status);
+        jsonError = formatted;
         console.warn('[WAFR DB] Customer cafes.rewards_catalog read failed:', jsonError);
       }
     } else if (Array.isArray(jsonRes.data)) {
       jsonReadSucceeded = true;
       ingestJsonRows(jsonRes.data as Array<{id: string; rewards_catalog?: unknown}>);
+    } else if (missingCafeColumns.has('rewards_catalog')) {
+      jsonSchemaError = 'HTTP 400 — 42703 — العمود cafes.rewards_catalog غير موجود في قاعدة البيانات.';
     }
 
-    // Safe fallback for mobile browsers when SDK call errored (e.g. expired JWT / CORS / transient cache)
+    // Safe fallback for mobile browsers when SDK call errored (skip pure missing-table/column errors)
     const shouldRetryViaRest =
       (Boolean(tableError) && !tableReadSucceeded) || (Boolean(jsonError) && !jsonReadSucceeded);
     if (shouldRetryViaRest) {
@@ -2215,9 +2284,13 @@ export async function fetchRewardsForPublicCafesDb(
     });
   });
 
+  const remoteSucceeded = tableReadSucceeded || jsonReadSucceeded;
+  const effectiveTableError = tableError || (!remoteSucceeded ? tableSchemaError : undefined);
+  const effectiveJsonError = jsonError || (!remoteSucceeded ? jsonSchemaError : undefined);
+
   const combinedErrors = [
-    tableError ? `rewards: ${tableError}` : '',
-    jsonError ? `catalog: ${jsonError}` : '',
+    effectiveTableError ? `rewards: ${effectiveTableError}` : '',
+    effectiveJsonError ? `catalog: ${effectiveJsonError}` : '',
   ]
     .filter(Boolean)
     .join(' | ');
@@ -2225,12 +2298,12 @@ export async function fetchRewardsForPublicCafesDb(
   return {
     rewards: Array.from(byId.values()),
     authoritativeCafeIds: Array.from(authoritativeCafeSet),
-    remoteSucceeded: tableReadSucceeded || jsonReadSucceeded,
+    remoteSucceeded,
     tableRowsMatched,
     jsonRowsMatched,
     error: combinedErrors || undefined,
-    tableError,
-    jsonError,
+    tableError: effectiveTableError,
+    jsonError: effectiveJsonError,
     httpStatus,
   };
 }
@@ -2276,7 +2349,7 @@ export async function saveRewardToSupabaseDb(
   mode: 'create' | 'update',
   reward: RewardItem,
   allCafeRewardsAfterChange: RewardItem[]
-): Promise<{persistedId: string; syncedRemote: boolean; error?: string}> {
+): Promise<{persistedId: string; syncedRemote: boolean; error?: string; syncWarning?: string}> {
   const normalizedReward = normalizeRewardItem(reward, reward.merchantId) || reward;
   const normalizedCafeRewards = allCafeRewardsAfterChange
     .map((item) => normalizeRewardItem(item, normalizedReward.merchantId))
@@ -2414,9 +2487,14 @@ export async function saveRewardToSupabaseDb(
     };
   }
 
-  // Schema lacks both `rewards` table and `cafes.rewards_catalog` column — keep saved locally cleanly
+  // Schema lacks both `rewards` table and `cafes.rewards_catalog` column — keep saved locally and warn clearly
   saveRewardsLocalCache(normalizedReward.merchantId, normalizedCafeRewards);
-  return {persistedId: normalizedReward.id, syncedRemote: false};
+  return {
+    persistedId: normalizedReward.id,
+    syncedRemote: false,
+    syncWarning:
+      'تم حفظ المكافأة محلياً على هذا الجهاز فقط لأن جدول public.rewards (PGRST205) والعمود cafes.rewards_catalog (42703) غير موجودين في Supabase، لذا لن تظهر تلقائياً على أجهزة الزبائن الأخرى حتى إضافتهما.',
+  };
 }
 
 export async function deleteRewardFromSupabaseDb(

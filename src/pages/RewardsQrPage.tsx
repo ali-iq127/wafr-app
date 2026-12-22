@@ -63,6 +63,39 @@ export function RewardsQrPage() {
     return () => window.clearInterval(id);
   }, [activePass, view]);
 
+  const cafeRewardsResult = selectedCafe
+    ? getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS)
+    : null;
+  const debugSignature = cafeRewardsResult
+    ? `${selectedCafe?.id}|${category}|${cafeRewardsResult.rawCount}|${cafeRewardsResult.mergedEntries
+        .map(({reward, source}) => `${source}:${reward.id}`)
+        .join(',')}`
+    : '';
+
+  useEffect(() => {
+    if (!selectedCafe || !cafeRewardsResult) return;
+    console.info('[WAFR Rewards Debug][RewardsQrPage]', {
+      cafeId: selectedCafe.id,
+      cafeName: selectedCafe.name,
+      rawCount: cafeRewardsResult.rawCount,
+      businessCount: cafeRewardsResult.matchedBusinessRewards.length,
+      activeCount: cafeRewardsResult.activeRewards.length,
+      catalogCount: cafeRewardsResult.catalogCount,
+      primaryCount: cafeRewardsResult.primaryCount,
+      mergedCount: cafeRewardsResult.mergedCount,
+      category,
+      items: cafeRewardsResult.mergedEntries.map(({reward, source}) => ({
+        id: reward.id,
+        title: reward.title,
+        source,
+        branchId: reward.branchId ?? null,
+        category: reward.category,
+        isActive: reward.isActive,
+      })),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [debugSignature]);
+
   if (!customerAuthProfile) {
     return <CustomerAuthView />;
   }
@@ -113,14 +146,20 @@ export function RewardsQrPage() {
     cafeCustomer?.memberCode ||
     `WFR-${(selectedCafe.shortCode || 'USR').slice(0, 3)}-${(customerAuthProfile.phone || customerAuthProfile.id).slice(-4).toUpperCase()}`;
   const cafeVouchers = getCustomerVouchersForCafe(selectedCafe.id);
-  const cafeRewardsResult = getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
+  const resolvedRewardsResult =
+    cafeRewardsResult ?? getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
   const {
     rawCount,
     matchedBusinessRewards,
     activeRewards,
-    unifiedRewards: cafeRewards,
+    mergedEntries,
+    mergedRewards: cafeRewards,
+    sourceById,
+    catalogCount,
+    primaryCount,
+    mergedCount,
     primaryGoalReward,
-  } = cafeRewardsResult;
+  } = resolvedRewardsResult;
   const businessCount = matchedBusinessRewards.length;
   const activeCount = activeRewards.length;
 
@@ -256,6 +295,18 @@ export function RewardsQrPage() {
             ))}
           </div>
 
+          {lastRewardsSyncError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 space-y-1"
+            >
+              <p className="font-bold">تعذر تحديث المكافآت من الخادم — تم الاحتفاظ بالقائمة الحالية</p>
+              <p className="font-mono text-[11px] text-amber-800 break-all" dir="ltr">
+                {lastRewardsSyncError}
+              </p>
+            </div>
+          )}
+
           {filteredRewards.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center space-y-3">
               <p className="text-sm text-slate-600">
@@ -299,6 +350,7 @@ export function RewardsQrPage() {
                 const isVoucherMode = reward.rewardMode === 'voucher';
                 const rewardPoints = Math.max(0, Number(reward.pointsCost) || 0);
                 const canAfford = isVoucherMode || cafePoints >= rewardPoints;
+                const itemSource = sourceById[reward.id] || 'catalog';
                 return (
                   <article
                     key={reward.id}
@@ -320,6 +372,15 @@ export function RewardsQrPage() {
                         }`}
                       >
                         {canAfford ? 'جاهزة' : 'غير متاحة لعدم كفاية الرصيد'}
+                      </span>
+                      <span
+                        className={`absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-xs ${
+                          itemSource === 'primary'
+                            ? 'bg-[#071022]/85 text-blue-200'
+                            : 'bg-[#1D63ED]/90 text-white'
+                        }`}
+                      >
+                        {itemSource === 'primary' ? 'المكافأة الرئيسية' : 'كتالوج المكافآت'}
                       </span>
                     </div>
                     <div className="p-5 flex-1 flex flex-col justify-between gap-4">
@@ -374,7 +435,7 @@ export function RewardsQrPage() {
             </div>
           )}
 
-          {/* Temporary dev diagnostic bar to inspect reward filtering counts */}
+          {/* Temporary dev diagnostic bar to inspect merged reward counts & sources */}
           <div
             className="rounded-xl border border-dashed border-slate-300 bg-slate-50/90 px-3.5 py-2 text-[11px] font-mono text-slate-600 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums"
             dir="ltr"
@@ -382,9 +443,20 @@ export function RewardsQrPage() {
             <span>rawCount: {rawCount}</span>
             <span>businessCount: {businessCount}</span>
             <span>activeCount: {activeCount}</span>
+            <span>catalogCount: {catalogCount}</span>
+            <span>primaryCount: {primaryCount}</span>
+            <span>mergedCount: {mergedCount}</span>
             <span>primaryGoal: {primaryGoalReward ? 1 : 0}</span>
             <span>shownCount: {filteredRewards.length}</span>
             <span>category: {category}</span>
+            {mergedEntries.length > 0 && (
+              <span className="w-full text-slate-500 break-words">
+                sources:{' '}
+                {mergedEntries
+                  .map(({reward, source}) => `[${source}] ${reward.title}`)
+                  .join(' | ')}
+              </span>
+            )}
             {lastRewardsSyncError && (
               <span className="text-red-600 break-all w-full">syncError: {lastRewardsSyncError}</span>
             )}
