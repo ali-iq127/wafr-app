@@ -1,11 +1,22 @@
 import {createClient} from '@supabase/supabase-js';
 
-export const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL || 'https://ddpnckwcxfiytpryjryg.supabase.co';
+function cleanEnvValue(raw: unknown, fallback: string): string {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+  return cleaned || fallback;
+}
 
-export const SUPABASE_PUBLISHABLE_KEY =
-  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-  'sb_publishable_gNWOwW7uQtJMBPL5MSedpw_MgIjnecp';
+export const SUPABASE_URL = cleanEnvValue(
+  import.meta.env.VITE_SUPABASE_URL,
+  'https://ddpnckwcxfiytpryjryg.supabase.co'
+).replace(/\/+$/, '');
+
+export const SUPABASE_PUBLISHABLE_KEY = cleanEnvValue(
+  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+  'sb_publishable_gNWOwW7uQtJMBPL5MSedpw_MgIjnecp'
+);
 
 function createSafeAuthStorage() {
   const memory = new Map<string, string>();

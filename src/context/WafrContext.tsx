@@ -273,6 +273,7 @@ interface WafrContextValue {
   cafesEmpty: boolean;
   isSyncingSupabase: boolean;
   rewardsRefreshing: boolean;
+  lastRewardsSyncError: string | null;
   refreshRewards: (
     cafeId?: string,
     options?: {forceRemote?: boolean; bypassCache?: boolean; notifyOnSuccess?: boolean}
@@ -590,6 +591,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   const [cafesEmpty, setCafesEmpty] = useState(false);
   const [isSyncingSupabase, setIsSyncingSupabase] = useState(false);
   const [rewardsRefreshing, setRewardsRefreshing] = useState(false);
+  const [lastRewardsSyncError, setLastRewardsSyncError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [pushPermission, setPushPermission] = useState<PushPermissionStatus>(() =>
     getBrowserNotificationPermission()
@@ -1882,33 +1884,35 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           result.authoritativeCafeIds.map((id) => id.trim().toLowerCase())
         );
 
-        // If remote fetch completely failed and we didn't get any rows, keep existing state intact
+        // Keep existing list intact whenever remote sync failed; expose the REAL error code/reason
         if (!result.remoteSucceeded && result.rewards.length === 0) {
+          const realErr = result.error || 'تعذر الوصول إلى جدول المكافآت حالياً.';
+          setLastRewardsSyncError(realErr);
           if (options?.notifyOnSuccess) {
-            notify(
-              'تعذر إعادة المزامنة حالياً',
-              'يرجى التحقق من اتصال الإنترنت والمحاولة مجدداً.',
-              'warning'
-            );
+            notify('تعذر إعادة مزامنة المكافآت', `أبقينا القائمة الحالية. السبب: ${realErr}`, 'warning');
           }
           return;
         }
+
+        setLastRewardsSyncError(result.error || null);
 
         const requestedCafeSet = new Set(targetIds.map((id) => id.trim().toLowerCase()));
         setState((prev) => {
           const nextMerchantsById = new Map(prev.merchants.map((m) => [m.id, m]));
           const byId = new Map<string, RewardItem>();
 
-          // On explicit bypassCache with remoteSucceeded, strictly replace requested cafes' rewards with fresh remote rows.
-          // Otherwise preserve previously loaded items for cafes without authoritative remote results.
+          // Preserve existing items if a remote error occurred or a cafe had no authoritative remote data.
+          // Only fully replace requested cafes on bypassCache when remoteSucceeded AND there was NO error.
+          const canStrictReplace =
+            Boolean(options?.bypassCache) && result.remoteSucceeded && !result.error;
           prev.rewards.forEach((r) => {
             const norm = normalizeRewardItem(r, r.merchantId, nextMerchantsById);
             if (!norm) return;
             const bizKey = (norm.businessId || norm.merchantId || '').trim().toLowerCase();
-            if (options?.bypassCache && result.remoteSucceeded && requestedCafeSet.has(bizKey)) {
+            if (canStrictReplace && requestedCafeSet.has(bizKey)) {
               return;
             }
-            if (!authoritativeSet.has(bizKey)) {
+            if (!authoritativeSet.has(bizKey) || result.error) {
               byId.set(norm.id, norm);
             }
           });
@@ -1929,18 +1933,28 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
             ? result.rewards.filter((r) => rewardBelongsToCafe(r, cafeId) && r.isActive !== false)
                 .length
             : result.rewards.filter((r) => r.isActive !== false).length;
-          notify(
-            result.remoteSucceeded ? 'تمت إعادة مزامنة المكافآت' : 'تم التحقق من المكافآت',
-            count > 0
-              ? `${count} مكافأة مفعّلة محمّلة مباشرة من قاعدة البيانات.`
-              : 'لا توجد مكافآت إضافية مفعّلة في قاعدة البيانات حالياً.',
-            'info'
-          );
+          if (result.error) {
+            notify(
+              'مزامنة جزئية للمكافآت',
+              `تم الاحتفاظ بـ ${count} مكافأة · تنبيه: ${result.error}`,
+              'warning'
+            );
+          } else {
+            notify(
+              result.remoteSucceeded ? 'تمت إعادة مزامنة المكافآت' : 'تم التحقق من المكافآت',
+              count > 0
+                ? `${count} مكافأة مفعّلة محمّلة مباشرة من قاعدة البيانات.`
+                : 'لا توجد مكافآت إضافية مفعّلة في قاعدة البيانات حالياً.',
+              'info'
+            );
+          }
         }
       } catch (err) {
-        console.error('[WAFR Rewards] Refresh failed:', err);
+        const realMsg = err instanceof Error ? err.message : String(err);
+        setLastRewardsSyncError(realMsg);
+        console.warn('[WAFR Rewards] Refresh failed:', realMsg);
         if (options?.notifyOnSuccess) {
-          notify('تعذر تحديث المكافآت حالياً', 'يرجى التحقق من الاتصال والمحاولة مرة أخرى.', 'warning');
+          notify('تعذر إعادة المزامنة', `أبقينا القائمة الحالية. السبب: ${realMsg}`, 'warning');
         }
       } finally {
         setRewardsRefreshing(false);
@@ -5091,6 +5105,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         cafesEmpty,
         isSyncingSupabase,
         rewardsRefreshing,
+        lastRewardsSyncError,
         refreshRewards,
         refreshFromSupabase,
         createDemoCafeInSupabase,

@@ -1921,6 +1921,66 @@ export interface FetchRewardsResult {
   remoteSucceeded: boolean;
   tableRowsMatched: number;
   jsonRowsMatched: number;
+  error?: string;
+  tableError?: string;
+  jsonError?: string;
+  httpStatus?: number;
+}
+
+function formatSupabaseOrHttpError(
+  err: {code?: string; message?: string; details?: string; hint?: string} | null | undefined,
+  status?: number
+): string {
+  const parts: string[] = [];
+  if (typeof status === 'number' && status >= 400) parts.push(`HTTP ${status}`);
+  if (err?.code) parts.push(err.code);
+  if (err?.message) parts.push(err.message);
+  return parts.join(' — ') || (status ? `HTTP ${status}` : 'خطأ غير معروف');
+}
+
+async function fetchRestJsonSafe(
+  pathWithQuery: string,
+  bearerToken?: string | null
+): Promise<{data: unknown[] | null; status?: number; error?: string}> {
+  if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY) {
+    return {data: null, error: 'إعدادات الاتصال بالخادم غير مكتملة.'};
+  }
+  try {
+    const token = bearerToken && bearerToken.trim() ? bearerToken.trim() : SUPABASE_PUBLISHABLE_KEY;
+    const response = await fetch(`${SUPABASE_URL}/rest/v1/${pathWithQuery}`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        apikey: SUPABASE_PUBLISHABLE_KEY,
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const errJson = (await response.json()) as {code?: string; message?: string};
+        detail = [errJson?.code, errJson?.message].filter(Boolean).join(' — ');
+      } catch {
+        detail = await response.text().catch(() => '');
+      }
+      return {
+        data: null,
+        status: response.status,
+        error: `HTTP ${response.status}${detail ? ` — ${detail.slice(0, 180)}` : ''}`,
+      };
+    }
+    const json = (await response.json()) as unknown;
+    return {
+      data: Array.isArray(json) ? json : [],
+      status: response.status,
+    };
+  } catch (err) {
+    return {
+      data: null,
+      error: err instanceof Error ? err.message : 'تعذر الوصول للخادم (Network Error)',
+    };
+  }
 }
 
 export async function fetchRewardsForPublicCafesDb(
@@ -1941,15 +2001,12 @@ export async function fetchRewardsForPublicCafesDb(
     };
   }
 
-  // Explicit refresh or cache bypass clears negative schema flags and stale mobile local cache
+  // Clear negative schema flags on explicit refresh/resync, but DO NOT wipe local cache before remote succeeds
   if (options?.forceRemote || options?.bypassCache) {
     if (rewardsTableAvailable === false) {
       rewardsTableAvailable = null;
     }
     missingCafeColumns.delete('rewards_catalog');
-  }
-  if (options?.bypassCache) {
-    uniqueIds.forEach((cafeId) => removeRewardsLocalCache(cafeId));
   }
 
   const validUuids = uniqueIds.filter(isValidUuid);
@@ -1961,6 +2018,9 @@ export async function fetchRewardsForPublicCafesDb(
   let jsonReadSucceeded = false;
   let tableRowsMatched = 0;
   let jsonRowsMatched = 0;
+  let tableError: string | undefined;
+  let jsonError: string | undefined;
+  let httpStatus: number | undefined;
 
   const pushRemoteReward = (item: RewardItem) => {
     byId.set(item.id, item);
@@ -1973,108 +2033,194 @@ export async function fetchRewardsForPublicCafesDb(
     }
   };
 
+  const ingestTableRows = (rows: DbRewardRow[]) => {
+    rows.forEach((row) => {
+      const record = row as unknown as Record<string, unknown>;
+      const candidateKeys = [
+        record.business_id,
+        record.businessId,
+        record.cafe_id,
+        record.merchant_id,
+        record.merchantId,
+      ]
+        .map((val) => normalizeEntityId(val))
+        .filter(Boolean);
+      const matchedKey = candidateKeys.find((k) => validUuidSet.has(k));
+      if (!matchedKey) return;
+
+      const canonicalCafeId =
+        uniqueIds.find((id) => normalizeEntityId(id) === matchedKey) || matchedKey;
+      const normalized = normalizeRewardItem(row, canonicalCafeId, merchantsById);
+      if (!normalized) return;
+
+      const syncedReward: RewardItem = {
+        ...normalized,
+        merchantId: canonicalCafeId,
+        businessId: canonicalCafeId,
+      };
+      pushRemoteReward(syncedReward);
+      authoritativeCafeSet.add(matchedKey);
+      tableRowsMatched += 1;
+    });
+  };
+
+  const ingestJsonRows = (rows: Array<{id: string; rewards_catalog?: unknown}>) => {
+    rows.forEach((row) => {
+      const cafeId = String(row.id || '').trim();
+      const bizKey = normalizeEntityId(cafeId);
+      const parsed = parseRewardsJson(row.rewards_catalog, cafeId, merchantsById);
+      if (parsed.length > 0) {
+        authoritativeCafeSet.add(bizKey);
+        parsed.forEach((item) => {
+          jsonRowsMatched += 1;
+          const syncedItem: RewardItem = {
+            ...item,
+            merchantId: cafeId,
+            businessId: cafeId,
+          };
+          if (!byId.has(syncedItem.id)) {
+            pushRemoteReward(syncedItem);
+          }
+        });
+      }
+    });
+  };
+
   if (validUuids.length > 0) {
     const [tableRes, jsonRes] = await Promise.all([
       rewardsTableAvailable === false
-        ? Promise.resolve({data: null, error: null})
+        ? Promise.resolve({data: null, error: null, status: undefined})
         : supabase.from('rewards').select('*'),
       missingCafeColumns.has('rewards_catalog')
-        ? Promise.resolve({data: null, error: null})
+        ? Promise.resolve({data: null, error: null, status: undefined})
         : supabase.from('cafes').select('id, rewards_catalog').in('id', validUuids),
     ]);
 
     if (rewardsTableAvailable !== false && !tableRes.error && Array.isArray(tableRes.data)) {
       rewardsTableAvailable = true;
       tableReadSucceeded = true;
-      (tableRes.data as DbRewardRow[]).forEach((row) => {
-        const record = row as unknown as Record<string, unknown>;
-        const candidateKeys = [
-          record.business_id,
-          record.businessId,
-          record.cafe_id,
-          record.merchant_id,
-          record.merchantId,
-        ]
-          .map((val) => normalizeEntityId(val))
-          .filter(Boolean);
-        const matchedKey = candidateKeys.find((k) => validUuidSet.has(k));
-        if (!matchedKey) return;
-
-        const canonicalCafeId =
-          uniqueIds.find((id) => normalizeEntityId(id) === matchedKey) || matchedKey;
-        const normalized = normalizeRewardItem(row, canonicalCafeId, merchantsById);
-        if (!normalized) return;
-
-        // Ensure canonical businessId/merchantId matches the matched business UUID even if one column was stale
-        const syncedReward: RewardItem = {
-          ...normalized,
-          merchantId: canonicalCafeId,
-          businessId: canonicalCafeId,
-        };
-        pushRemoteReward(syncedReward);
-        authoritativeCafeSet.add(matchedKey);
-        tableRowsMatched += 1;
-      });
+      ingestTableRows(tableRes.data as DbRewardRow[]);
     } else if (tableRes.error) {
+      if (typeof tableRes.status === 'number') httpStatus = tableRes.status;
       if (isMissingTableError(tableRes.error)) {
         rewardsTableAvailable = false;
       } else {
-        console.error('[WAFR DB] Customer rewards table read failed:', tableRes.error);
+        tableError = formatSupabaseOrHttpError(tableRes.error, tableRes.status);
+        console.warn('[WAFR DB] Customer rewards table read failed:', tableError);
       }
     }
 
     if (jsonRes.error) {
+      if (typeof jsonRes.status === 'number' && !httpStatus) httpStatus = jsonRes.status;
       const missingCol = extractMissingSchemaColumn(jsonRes.error);
       if (missingCol === 'rewards_catalog') {
         missingCafeColumns.add('rewards_catalog');
       } else {
-        console.error('[WAFR DB] Customer cafes.rewards_catalog read failed:', jsonRes.error);
+        jsonError = formatSupabaseOrHttpError(jsonRes.error, jsonRes.status);
+        console.warn('[WAFR DB] Customer cafes.rewards_catalog read failed:', jsonError);
       }
     } else if (Array.isArray(jsonRes.data)) {
       jsonReadSucceeded = true;
-      (jsonRes.data as Array<{id: string; rewards_catalog?: unknown}>).forEach((row) => {
-        const cafeId = String(row.id || '').trim();
-        const bizKey = normalizeEntityId(cafeId);
-        const parsed = parseRewardsJson(row.rewards_catalog, cafeId, merchantsById);
-        if (parsed.length > 0) {
-          authoritativeCafeSet.add(bizKey);
-          parsed.forEach((item) => {
-            jsonRowsMatched += 1;
-            const syncedItem: RewardItem = {
-              ...item,
-              merchantId: cafeId,
-              businessId: cafeId,
-            };
-            if (!byId.has(syncedItem.id)) {
-              pushRemoteReward(syncedItem);
-            }
-          });
+      ingestJsonRows(jsonRes.data as Array<{id: string; rewards_catalog?: unknown}>);
+    }
+
+    // Safe fallback for mobile browsers when SDK call errored (e.g. expired JWT / CORS / transient cache)
+    const shouldRetryViaRest =
+      (Boolean(tableError) && !tableReadSucceeded) || (Boolean(jsonError) && !jsonReadSucceeded);
+    if (shouldRetryViaRest) {
+      let activeToken: string | null = null;
+      try {
+        const {data: sess} = await supabase.auth.getSession();
+        if (sess?.session?.access_token) {
+          const isAuthErr = /401|JWT|PGRST301/i.test(`${tableError || ''} ${jsonError || ''}`);
+          if (isAuthErr) {
+            const refreshed = await supabase.auth.refreshSession();
+            activeToken = refreshed.data?.session?.access_token ?? null;
+          } else {
+            activeToken = sess.session.access_token;
+          }
         }
-      });
+      } catch {
+        activeToken = null;
+      }
+
+      if (tableError && !tableReadSucceeded) {
+        const restTable = await fetchRestJsonSafe('rewards?select=*', activeToken);
+        if (Array.isArray(restTable.data)) {
+          tableReadSucceeded = true;
+          tableError = undefined;
+          rewardsTableAvailable = true;
+          ingestTableRows(restTable.data as DbRewardRow[]);
+        } else if (restTable.error) {
+          // Retry once anonymously with publishable key in case an expired/restricted user JWT blocked public read
+          const anonTable = activeToken
+            ? await fetchRestJsonSafe('rewards?select=*', null)
+            : restTable;
+          if (Array.isArray(anonTable.data)) {
+            tableReadSucceeded = true;
+            tableError = undefined;
+            rewardsTableAvailable = true;
+            ingestTableRows(anonTable.data as DbRewardRow[]);
+          } else {
+            tableError = anonTable.error || restTable.error;
+            if (anonTable.status) httpStatus = anonTable.status;
+          }
+        }
+      }
+
+      if (jsonError && !jsonReadSucceeded) {
+        const inClause = `(${validUuids.map((id) => encodeURIComponent(id)).join(',')})`;
+        const restJson = await fetchRestJsonSafe(
+          `cafes?select=id,rewards_catalog&id=in.${inClause}`,
+          activeToken
+        );
+        if (Array.isArray(restJson.data)) {
+          jsonReadSucceeded = true;
+          jsonError = undefined;
+          ingestJsonRows(restJson.data as Array<{id: string; rewards_catalog?: unknown}>);
+        } else if (restJson.error) {
+          const anonJson = activeToken
+            ? await fetchRestJsonSafe(`cafes?select=id,rewards_catalog&id=in.${inClause}`, null)
+            : restJson;
+          if (Array.isArray(anonJson.data)) {
+            jsonReadSucceeded = true;
+            jsonError = undefined;
+            ingestJsonRows(anonJson.data as Array<{id: string; rewards_catalog?: unknown}>);
+          } else {
+            jsonError = anonJson.error || restJson.error;
+            if (!httpStatus && anonJson.status) httpStatus = anonJson.status;
+          }
+        }
+      }
     }
   }
 
-  // Persist fresh remote data back to local cache so mobile browsers replace stale entries
+  // Only overwrite local cache AFTER fresh remote data actually arrived for that business
   remoteRewardsByCafe.forEach((items, bizKey) => {
     const matchedCafeId = uniqueIds.find((id) => normalizeEntityId(id) === bizKey) || bizKey;
     saveRewardsLocalCache(matchedCafeId, items);
   });
 
-  // Skip local cache entirely when bypassCache is requested
-  if (!options?.bypassCache) {
-    uniqueIds.forEach((cafeId) => {
-      const bizKey = normalizeEntityId(cafeId);
-      if (authoritativeCafeSet.has(bizKey)) {
-        return;
+  // Fall back to local cache for businesses that had no authoritative remote data
+  uniqueIds.forEach((cafeId) => {
+    const bizKey = normalizeEntityId(cafeId);
+    if (authoritativeCafeSet.has(bizKey)) {
+      return;
+    }
+    const cached = readRewardsLocalCache(cafeId, merchantsById);
+    cached.forEach((item) => {
+      if (!byId.has(item.id)) {
+        byId.set(item.id, item);
       }
-      const cached = readRewardsLocalCache(cafeId, merchantsById);
-      cached.forEach((item) => {
-        if (!byId.has(item.id)) {
-          byId.set(item.id, item);
-        }
-      });
     });
-  }
+  });
+
+  const combinedErrors = [
+    tableError ? `rewards: ${tableError}` : '',
+    jsonError ? `catalog: ${jsonError}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
 
   return {
     rewards: Array.from(byId.values()),
@@ -2082,6 +2228,10 @@ export async function fetchRewardsForPublicCafesDb(
     remoteSucceeded: tableReadSucceeded || jsonReadSucceeded,
     tableRowsMatched,
     jsonRowsMatched,
+    error: combinedErrors || undefined,
+    tableError,
+    jsonError,
+    httpStatus,
   };
 }
 

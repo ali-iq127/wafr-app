@@ -27,6 +27,7 @@ export function RewardsQrPage() {
     merchants,
     rewards,
     rewardsRefreshing,
+    lastRewardsSyncError,
     refreshRewards,
     rewardsSubView: view,
     setRewardsSubView: setView,
@@ -384,6 +385,9 @@ export function RewardsQrPage() {
             <span>primaryGoal: {primaryGoalReward ? 1 : 0}</span>
             <span>shownCount: {filteredRewards.length}</span>
             <span>category: {category}</span>
+            {lastRewardsSyncError && (
+              <span className="text-red-600 break-all w-full">syncError: {lastRewardsSyncError}</span>
+            )}
           </div>
         </div>
       )}
