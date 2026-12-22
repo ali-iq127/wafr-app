@@ -1646,14 +1646,18 @@ export function getRewardBusinessId(
 ): string {
   if (!raw || typeof raw !== 'object') return '';
   const record = raw as Record<string, unknown>;
-  const candidate =
-    record.businessId ??
-    record.business_id ??
-    record.merchantId ??
-    record.cafe_id ??
-    record.merchant_id ??
-    '';
-  return String(candidate || '').trim();
+  const candidates = [
+    record.businessId,
+    record.business_id,
+    record.merchantId,
+    record.cafe_id,
+    record.merchant_id,
+  ];
+  for (const candidate of candidates) {
+    const cleaned = String(candidate ?? '').trim();
+    if (cleaned) return cleaned;
+  }
+  return '';
 }
 
 export function rewardBelongsToCafe(
@@ -1801,7 +1805,7 @@ export function normalizeRewardItem(
   const rawDesc = String(row.description ?? '').trim();
 
   return {
-    id: String(row.id || `rew-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
+    id: String(row.id || `rew-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
     merchantId,
     businessId: merchantId,
     branchId,
@@ -2138,6 +2142,7 @@ export async function saveRewardToSupabaseDb(
               item.id === normalizedReward.id ? {...item, id: persistedId} : item
             );
             saveRewardsLocalCache(normalizedReward.merchantId, updatedCache);
+            void syncRewardsJsonToCafeDb(normalizedReward.merchantId, updatedCache);
             return {persistedId, syncedRemote: true};
           }
           if (res.error) {
@@ -2169,6 +2174,7 @@ export async function saveRewardToSupabaseDb(
           if (!res.error && res.data) {
             rewardsTableAvailable = true;
             saveRewardsLocalCache(normalizedReward.merchantId, normalizedCafeRewards);
+            void syncRewardsJsonToCafeDb(normalizedReward.merchantId, normalizedCafeRewards);
             return {persistedId: String((res.data as DbRewardRow).id), syncedRemote: true};
           }
           if (res.error) {
@@ -3468,6 +3474,15 @@ export async function insertVoucherDb(payload: {
     redeemed_at: payload.redeemed_at || null,
   };
 
+  const minimalPayload = {
+    cafe_id: rowPayload.cafe_id,
+    customer_id: rowPayload.customer_id,
+    voucher_code: rowPayload.voucher_code,
+    reward_name: rowPayload.reward_name,
+    voucher_type: rowPayload.voucher_type,
+    status: rowPayload.status,
+  };
+
   const isRlsError = (err: {code?: string; message?: string} | null | undefined) =>
     Boolean(
       err &&
@@ -3475,47 +3490,19 @@ export async function insertVoucherDb(payload: {
           /row-level security|permission denied/i.test(err.message || ''))
     );
 
-  const res = await supabase.from('vouchers').insert(rowPayload).select('*').single();
-  if (!res.error && res.data) {
-    return {data: res.data as DbVoucherRow, error: null};
-  }
-
-  if (isRlsError(res.error)) {
-    // Attempt 1: Only for customer accounts, link user_id if the customer row is currently unlinked
-    try {
-      const {data: authData} = await supabase.auth.getUser();
-      const authUser = authData?.user;
-      const isCustomerAccount = Boolean(
-        authUser &&
-          (isCustomerPhoneAliasEmail(authUser.email) ||
-            String(authUser.user_metadata?.role || '').trim().toLowerCase() === 'customer')
-      );
-      if (authUser?.id && isCustomerAccount) {
-        const custCheck = await supabase
-          .from('customers')
-          .select('user_id')
-          .eq('id', rowPayload.customer_id)
-          .eq('cafe_id', rowPayload.cafe_id)
-          .maybeSingle();
-        if (!custCheck.error && custCheck.data && !custCheck.data.user_id) {
-          await linkCustomerUserIdDb(rowPayload.customer_id, rowPayload.cafe_id, authUser.id);
-          const retryLinked = await supabase
-            .from('vouchers')
-            .insert(rowPayload)
-            .select('*')
-            .single();
-          if (!retryLinked.error && retryLinked.data) {
-            return {data: retryLinked.data as DbVoucherRow, error: null};
-          }
-        }
+  const tryInsert = async (
+    body: Record<string, unknown>,
+    withProjection: boolean
+  ): Promise<{data: DbVoucherRow | null; error: {code?: string; message: string; details?: string; hint?: string} | null}> => {
+    if (withProjection) {
+      const r = await supabase.from('vouchers').insert(body).select('*').single();
+      if (!r.error && r.data) {
+        return {data: r.data as DbVoucherRow, error: null};
       }
-    } catch {
-      // Ignore auth lookup errors and proceed to final check
+      return {data: null, error: r.error as {code?: string; message: string; details?: string; hint?: string} | null};
     }
-
-    // Attempt 2: Insert without returning projection in case SELECT RLS is stricter than INSERT RLS
-    const insertOnly = await supabase.from('vouchers').insert(rowPayload);
-    if (!insertOnly.error) {
+    const r = await supabase.from('vouchers').insert(body);
+    if (!r.error) {
       return {
         data: {
           id: `vch-${Date.now()}`,
@@ -3524,17 +3511,120 @@ export async function insertVoucherDb(payload: {
         error: null,
       };
     }
+    return {data: null, error: r.error as {code?: string; message: string; details?: string; hint?: string} | null};
+  };
+
+  const res = await tryInsert(rowPayload, true);
+  if (res.data) {
+    return {data: res.data, error: null};
+  }
+
+  let lastError = res.error;
+
+  if (isRlsError(lastError)) {
+    // Attempt 1: Refresh session JWT in case an expired token downgraded the request to anon
+    try {
+      const {data: sessionData} = await supabase.auth.getSession();
+      let authUser = sessionData?.session?.user ?? null;
+      if (sessionData?.session) {
+        const refreshed = await supabase.auth.refreshSession();
+        if (!refreshed.error && refreshed.data?.session?.user) {
+          authUser = refreshed.data.session.user;
+          const retryRefreshed = await tryInsert(rowPayload, true);
+          if (retryRefreshed.data) {
+            return {data: retryRefreshed.data, error: null};
+          }
+          if (retryRefreshed.error) lastError = retryRefreshed.error;
+        }
+      } else {
+        const {data: userData} = await supabase.auth.getUser();
+        authUser = userData?.user ?? null;
+      }
+
+      // Attempt 2: For customer accounts, link user_id if the customer row is currently unlinked
+      const isCustomerAccount = Boolean(
+        authUser &&
+          (isCustomerPhoneAliasEmail(authUser.email) ||
+            String(authUser.user_metadata?.role || '').trim().toLowerCase() === 'customer')
+      );
+      if (authUser?.id && isCustomerAccount && isRlsError(lastError)) {
+        const custCheck = await supabase
+          .from('customers')
+          .select('user_id')
+          .eq('id', rowPayload.customer_id)
+          .eq('cafe_id', rowPayload.cafe_id)
+          .maybeSingle();
+        if (!custCheck.error && custCheck.data && !custCheck.data.user_id) {
+          await linkCustomerUserIdDb(rowPayload.customer_id, rowPayload.cafe_id, authUser.id);
+          const retryLinked = await tryInsert(rowPayload, true);
+          if (retryLinked.data) {
+            return {data: retryLinked.data, error: null};
+          }
+          if (retryLinked.error) lastError = retryLinked.error;
+        }
+      }
+    } catch {
+      // Ignore auth refresh errors and continue fallback attempts
+    }
+
+    // Attempt 3: Insert without returning projection in case SELECT RLS is stricter than INSERT RLS
+    if (isRlsError(lastError)) {
+      const insertOnly = await tryInsert(rowPayload, false);
+      if (insertOnly.data) {
+        return {data: insertOnly.data, error: null};
+      }
+      if (insertOnly.error) lastError = insertOnly.error;
+    }
+
+    // Attempt 4: Insert minimal required columns in case optional columns lack INSERT grant
+    if (isRlsError(lastError)) {
+      const minInsert = await tryInsert(minimalPayload, false);
+      if (minInsert.data) {
+        return {data: minInsert.data, error: null};
+      }
+      if (minInsert.error) lastError = minInsert.error;
+    }
+
+    console.warn('[WAFR DB] insertVoucherDb rejected by database permissions:', {
+      code: lastError?.code || '42501',
+      message: lastError?.message,
+      details: lastError?.details,
+      hint: lastError?.hint,
+    });
+
+    const realReason = [lastError?.message, lastError?.details, lastError?.hint]
+      .filter((part): part is string => typeof part === 'string' && Boolean(part.trim()))
+      .join(' — ');
 
     return {
       data: null,
       error: {
-        code: insertOnly.error.code || '42501',
-        message: 'تم رفض إصدار القسيمة بسبب صلاحيات قاعدة البيانات.',
+        code: lastError?.code || '42501',
+        message: realReason
+          ? `تم رفض إصدار القسيمة (${lastError?.code || '42501'}): ${realReason}`
+          : 'تم رفض إصدار القسيمة بسبب صلاحيات قاعدة البيانات.',
       },
     };
   }
 
-  return {data: null, error: res.error};
+  return {data: null, error: lastError};
+}
+
+export async function deleteVoucherDb(
+  voucherId: string,
+  cafeId?: string
+): Promise<{ok: boolean; error?: string}> {
+  if (!isValidUuid(voucherId)) return {ok: false, error: 'INVALID_VOUCHER_UUID'};
+  let query = supabase.from('vouchers').delete().eq('id', voucherId.trim());
+  if (cafeId && isValidUuid(cafeId)) {
+    query = query.eq('cafe_id', cafeId.trim());
+  }
+  const res = await query;
+  if (res.error) {
+    console.warn('[WAFR DB] deleteVoucherDb rollback failed:', res.error);
+    return {ok: false, error: res.error.message};
+  }
+  return {ok: true};
 }
 
 export async function redeemVoucherDb(

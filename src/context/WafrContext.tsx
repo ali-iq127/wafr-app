@@ -54,6 +54,7 @@ import {
   clearActiveSessionTokenLocal,
   deleteCafeWithRelationsDb,
   deleteRewardFromSupabaseDb,
+  deleteVoucherDb,
   extractPhoneFromAliasEmail,
   fetchAllBranchesMapDb,
   fetchAllFromSupabase,
@@ -2522,10 +2523,12 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         });
 
         if (vRes.error || !vRes.data) {
-          console.error('[WAFR] claimStampCardReward voucher insert failed:', vRes.error);
+          console.warn('[WAFR] claimStampCardReward voucher insert failed:', vRes.error);
           notify(
             'فشل إصدار القسيمة',
-            'تعذر حفظ القسيمة حالياً، يرجى المحاولة مرة أخرى.',
+            vRes.error?.code === '42501'
+              ? 'لم يتم خصم أي أختام. يلزم تفعيل صلاحية إصدار القسائم من إدارة النظام.'
+              : 'تعذر حفظ القسيمة حالياً، يرجى المحاولة مرة أخرى.',
             'warning'
           );
           return null;
@@ -2603,8 +2606,20 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
   const redeemReward = useCallback(
     async (rewardId: string, expectedCafeId?: string) => {
-      const reward = state.rewards.find((r) => r.id === rewardId);
-      if (!reward) return null;
+      const cleanedRewardId = String(rewardId || '').trim();
+      const reward = state.rewards.find((r) => r.id === cleanedRewardId);
+      if (!reward) {
+        notify(
+          'فشل إصدار القسيمة',
+          `لم يتم العثور على المكافأة المطلوبة (ID: ${cleanedRewardId || 'فارغ'}).`,
+          'warning'
+        );
+        return null;
+      }
+
+      const targetBusinessId = String(
+        reward.businessId || reward.merchantId || expectedCafeId || ''
+      ).trim();
       if (expectedCafeId && !rewardBelongsToCafe(reward, expectedCafeId)) {
         notify(
           'عملية غير مسموحة',
@@ -2618,32 +2633,39 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         return null;
       }
 
-      const merchant = state.merchants.find((m) => m.id === reward.merchantId);
+      const merchant = state.merchants.find(
+        (m) => m.id.trim().toLowerCase() === targetBusinessId.toLowerCase()
+      );
+      const effectiveBusinessId = merchant?.id || targetBusinessId;
       const mode: RewardMode = reward.rewardMode || 'points';
-      const pointsToDeduct = mode === 'points' ? Math.max(0, reward.pointsCost) : 0;
+      const rewardPointsCost = Math.max(0, Math.round(Number(reward.pointsCost) || 0));
+      const pointsToDeduct = mode === 'points' ? rewardPointsCost : 0;
+      const rewardValueIqd = Math.max(0, Number(reward.valueIqd) || 0);
+      const rewardValidDays = Math.max(1, Math.round(Number(reward.validDays) || 30));
+      const requiredStamps = Math.max(0, Math.round(Number(reward.stampsCost) || 0));
 
-      // STRICT per-business isolation: ONLY read points from the customer record belonging to reward.merchantId!
-      const strictCafeCustomer = getCustomerRecordForCafe(reward.merchantId);
-      const cafePointsBalance = strictCafeCustomer?.points ?? 0;
+      // STRICT per-business isolation: ONLY read points from the customer record belonging to effectiveBusinessId!
+      const strictCafeCustomer = getCustomerRecordForCafe(effectiveBusinessId);
+      const cafePointsBalance = Number(strictCafeCustomer?.points ?? 0) || 0;
 
       if (mode === 'points' && cafePointsBalance < pointsToDeduct) {
         notify(
           `رصيدك في ${merchant?.name || reward.merchantName} غير كافٍ`,
-          `تحتاج ${(pointsToDeduct - cafePointsBalance).toLocaleString('en-US')} نقطة إضافية داخل هذا النشاط فقط.`,
+          `رصيدك الحالي ${cafePointsBalance.toLocaleString('en-US')} نقطة والمطلوب ${pointsToDeduct.toLocaleString('en-US')} نقطة (تحتاج ${(pointsToDeduct - cafePointsBalance).toLocaleString('en-US')} نقطة إضافية).`,
           'warning'
         );
         return null;
       }
 
       const matchingCard =
-        mode === 'voucher' && reward.stampsCost && reward.stampsCost > 0
-          ? state.stampCards.find((card) => card.merchantId === reward.merchantId)
+        mode === 'voucher' && requiredStamps > 0
+          ? state.stampCards.find((card) => card.merchantId === effectiveBusinessId)
           : undefined;
 
-      if (matchingCard && reward.stampsCost && matchingCard.currentStamps < reward.stampsCost) {
+      if (matchingCard && requiredStamps > 0 && Number(matchingCard.currentStamps) < requiredStamps) {
         notify(
           'عدد الأختام غير كافٍ حالياً',
-          `تحتاج ${reward.stampsCost - matchingCard.currentStamps} أختام إضافية لاستلام ${reward.title}`,
+          `تحتاج ${requiredStamps - Number(matchingCard.currentStamps)} أختام إضافية لاستلام ${reward.title}`,
           'warning'
         );
         return null;
@@ -2653,7 +2675,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       const cafeCustomer =
         strictCafeCustomer ??
         (customerAuthProfile
-          ? await ensureCustomerRecordForCafe(reward.merchantId)
+          ? await ensureCustomerRecordForCafe(effectiveBusinessId)
           : null);
 
       if (!cafeCustomer) {
@@ -2665,10 +2687,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         return null;
       }
 
+      const currentPointsNum = Number(cafeCustomer.points ?? 0) || 0;
+      const nextPointsBalance = Math.max(0, currentPointsNum - pointsToDeduct);
+
       const code = makeVoucherCode(merchant?.shortCode || 'WFR');
       const {date, time} = nowDateAndTime();
       const issuedAtIso = new Date().toISOString();
-      const expiresAt = new Date(Date.now() + reward.validDays * 86400000).toISOString().slice(0, 10);
+      const expiresAt = new Date(Date.now() + rewardValidDays * 86400000).toISOString().slice(0, 10);
       const resolvedImage = reward.imageUrl ?? merchant?.rewardImageUrl;
       const txNote =
         mode === 'voucher'
@@ -2676,27 +2701,25 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           : `استبدال مكافأة مقابل نقاط: ${reward.title} (${pointsToDeduct} نقطة) - ${code}`;
 
       let voucherId = `vch-${Date.now()}`;
-      let resolvedCafeId = reward.merchantId;
-      let resolvedCustomerId = cafeCustomer.id;
+      let resolvedCafeId = effectiveBusinessId;
+      let resolvedCustomerId = String(cafeCustomer.id || '').trim();
       let resolvedMerchantName = merchant?.name || reward.merchantName;
       if (supabaseConnection.status === 'connected') {
-        const cafeUuid = isValidUuid(merchant?.id || reward.merchantId)
-          ? (merchant?.id || reward.merchantId).trim()
-          : null;
-        const customerUuid = isValidUuid(cafeCustomer.id) ? cafeCustomer.id.trim() : null;
+        const cafeUuid = isValidUuid(effectiveBusinessId) ? effectiveBusinessId.trim() : null;
+        const customerUuid = isValidUuid(resolvedCustomerId) ? resolvedCustomerId : null;
 
         if (!cafeUuid) {
           notify(
-            'لا يوجد نشاط تجاري مسجّل حالياً',
-            'يرجى اختيار نشاط تجاري صالح أولاً.',
+            'فشل إصدار القسيمة',
+            `معرّف النشاط التجاري غير صالح (${effectiveBusinessId || 'فارغ'}).`,
             'warning'
           );
           return null;
         }
         if (!customerUuid) {
           notify(
-            'تعذر إصدار القسيمة لهذا النشاط',
-            'يرجى الانضمام إلى هذا النشاط التجاري أولاً.',
+            'فشل إصدار القسيمة',
+            'لم يتم العثور على سجل عضويتك في هذا النشاط. يرجى إعادة فتح المحفظة أو الانضمام أولاً.',
             'warning'
           );
           return null;
@@ -2707,6 +2730,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         resolvedMerchantName =
           state.merchants.find((m) => m.id === cafeUuid)?.name || resolvedMerchantName;
 
+        // Step 1: Create voucher
         const vRes = await insertVoucherDb({
           cafe_id: resolvedCafeId,
           customer_id: resolvedCustomerId,
@@ -2720,38 +2744,67 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         });
 
         if (vRes.error || !vRes.data) {
-          console.error('[WAFR] redeemReward voucher insert failed:', vRes.error);
+          const reason = [vRes.error?.code, vRes.error?.message]
+            .filter((part): part is string => Boolean(part && part.trim()))
+            .join(' — ');
+          console.warn('[WAFR] redeemReward voucher insert failed:', {
+            rewardId: reward.id,
+            businessId: resolvedCafeId,
+            customerId: resolvedCustomerId,
+            pointsCost: pointsToDeduct,
+            customerPoints: currentPointsNum,
+            error: vRes.error,
+          });
           notify(
             'فشل إصدار القسيمة',
-            'تعذر حفظ القسيمة حالياً، يرجى المحاولة مرة أخرى.',
+            `لم يتم خصم أي نقاط من رصيدك. السبب: ${reason || 'تعذر حفظ القسيمة في قاعدة البيانات.'}`,
             'warning'
           );
           return null;
         }
         voucherId = String(vRes.data.id);
 
-        const updateOps: Array<Promise<unknown>> = [
-          insertTransactionDb({
-            cafe_id: resolvedCafeId,
-            customer_id: resolvedCustomerId,
-            type: 'استبدال مكافأة',
-            points_delta: -pointsToDeduct,
-            note: txNote,
-          }),
-        ];
+        // Step 2: Deduct points atomically (rollback voucher if balance update fails)
         if (pointsToDeduct > 0) {
-          updateOps.push(
-            updateCustomerDb(
-              resolvedCustomerId,
-              {
-                points_balance: Math.max(0, cafeCustomer.points - pointsToDeduct),
-                last_visit_at: issuedAtIso,
-              },
-              resolvedCafeId
-            )
+          const cusRes = await updateCustomerDb(
+            resolvedCustomerId,
+            {
+              points_balance: nextPointsBalance,
+              last_visit_at: issuedAtIso,
+            },
+            resolvedCafeId
           );
+          if (cusRes.error) {
+            await deleteVoucherDb(voucherId, resolvedCafeId);
+            const reason = [cusRes.error.code, cusRes.error.message]
+              .filter((part): part is string => Boolean(part && part.trim()))
+              .join(' — ');
+            console.warn('[WAFR] redeemReward balance update failed — rolled back voucher:', {
+              voucherId,
+              businessId: resolvedCafeId,
+              customerId: resolvedCustomerId,
+              error: cusRes.error,
+            });
+            notify(
+              'فشل خصم النقاط وتم التراجع عن القسيمة',
+              `لم يتم خصم أي نقاط. السبب: ${reason || 'تعذر تحديث الرصيد.'}`,
+              'warning'
+            );
+            return null;
+          }
         }
-        await Promise.all(updateOps);
+
+        // Step 3: Record audit transaction
+        const txRes = await insertTransactionDb({
+          cafe_id: resolvedCafeId,
+          customer_id: resolvedCustomerId,
+          type: 'استبدال مكافأة',
+          points_delta: -pointsToDeduct,
+          note: txNote,
+        });
+        if (txRes.error) {
+          console.warn('[WAFR] redeemReward tx insert failed (voucher & balance committed):', txRes.error);
+        }
       }
 
       const newVoucher: ActiveVoucher = {
@@ -2792,24 +2845,24 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           c.id === resolvedCustomerId && (!c.cafeId || c.cafeId === resolvedCafeId)
             ? {
                 ...c,
-                points: Math.max(0, c.points - pointsToDeduct),
-                totalSavedIqd: c.totalSavedIqd + reward.valueIqd,
+                points: nextPointsBalance,
+                totalSavedIqd: (Number(c.totalSavedIqd) || 0) + rewardValueIqd,
               }
             : c
         ),
         stampCards:
-          matchingCard && reward.stampsCost
+          matchingCard && requiredStamps > 0
             ? prev.stampCards.map((card) =>
                 card.id === matchingCard.id
                   ? {
                       ...card,
-                      currentStamps: Math.max(0, card.currentStamps - (reward.stampsCost || 0)),
+                      currentStamps: Math.max(0, Number(card.currentStamps) - requiredStamps),
                     }
                   : card
               )
             : prev.stampCards,
         rewards: prev.rewards.map((r) =>
-          r.id === reward.id ? {...r, stockLeft: Math.max(0, r.stockLeft - 1)} : r
+          r.id === reward.id ? {...r, stockLeft: Math.max(0, (Number(r.stockLeft) || 0) - 1)} : r
         ),
         vouchers: [newVoucher, ...prev.vouchers],
         transactions: [newTx, ...prev.transactions],
@@ -2832,47 +2885,51 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
   const redeemMerchantPointsVoucher = useCallback(
     async (merchantId: string) => {
-      const merchant = state.merchants.find((m) => m.id === merchantId);
-      if (!merchant) return null;
+      const cleanedMerchantId = String(merchantId || '').trim();
+      const merchant = state.merchants.find(
+        (m) => m.id.trim().toLowerCase() === cleanedMerchantId.toLowerCase()
+      );
+      if (!merchant) {
+        notify('فشل إصدار القسيمة', 'لم يتم العثور على النشاط التجاري المختار.', 'warning');
+        return null;
+      }
 
-      // STRICT per-business isolation: ONLY check balance inside merchantId!
-      const cafeCustomer = getCustomerRecordForCafe(merchantId);
-      const cafePointsBalance = cafeCustomer?.points ?? 0;
+      // STRICT per-business isolation: ONLY check balance inside merchant.id!
+      const cafeCustomer = getCustomerRecordForCafe(merchant.id);
+      const cafePointsBalance = Number(cafeCustomer?.points ?? 0) || 0;
+      const targetPoints = Number(VOUCHER_TARGET_POINTS) || 500;
 
-      if (!cafeCustomer || cafePointsBalance < VOUCHER_TARGET_POINTS) {
+      if (!cafeCustomer || cafePointsBalance < targetPoints) {
         notify(
           `رصيدك في ${merchant.name} غير كافٍ`,
-          `تحتاج ${(VOUCHER_TARGET_POINTS - cafePointsBalance).toLocaleString('en-US')} نقطة إضافية داخل ${merchant.name} فقط.`,
+          `رصيدك الحالي ${cafePointsBalance.toLocaleString('en-US')} نقطة والمطلوب ${targetPoints.toLocaleString('en-US')} نقطة.`,
           'warning'
         );
         return null;
       }
 
+      const nextPointsBalance = Math.max(0, cafePointsBalance - targetPoints);
       const code = makeVoucherCode(merchant.shortCode || 'WFR');
       const {date, time} = nowDateAndTime();
       const issuedAtIso = new Date().toISOString();
       const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
-      const txNote = `إصدار قسيمة ${merchant.rewardTitle} (${VOUCHER_TARGET_POINTS} نقطة) - ${code}`;
+      const txNote = `إصدار قسيمة ${merchant.rewardTitle} (${targetPoints} نقطة) - ${code}`;
 
       let voucherId = `vch-${Date.now()}`;
       let resolvedCafeId = merchant.id;
-      let resolvedCustomerId = cafeCustomer.id;
+      let resolvedCustomerId = String(cafeCustomer.id || '').trim();
       if (supabaseConnection.status === 'connected') {
         const cafeUuid = isValidUuid(merchant.id) ? merchant.id.trim() : null;
-        const customerUuid = isValidUuid(cafeCustomer.id) ? cafeCustomer.id.trim() : null;
+        const customerUuid = isValidUuid(resolvedCustomerId) ? resolvedCustomerId : null;
 
         if (!cafeUuid) {
-          notify(
-            'لا يوجد نشاط تجاري مسجّل حالياً',
-            'يرجى اختيار نشاط تجاري صالح أولاً.',
-            'warning'
-          );
+          notify('فشل إصدار القسيمة', 'معرّف النشاط التجاري غير صالح.', 'warning');
           return null;
         }
         if (!customerUuid) {
           notify(
-            'تعذر إصدار القسيمة لهذا النشاط',
-            'يرجى التأكد من تفعيل بطاقتك في هذا النشاط أولاً.',
+            'فشل إصدار القسيمة',
+            'لم يتم العثور على سجل عضويتك في هذا النشاط. يرجى إعادة فتح المحفظة أو الانضمام أولاً.',
             'warning'
           );
           return null;
@@ -2880,6 +2937,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         resolvedCafeId = cafeUuid;
         resolvedCustomerId = customerUuid;
 
+        // Step 1: Create voucher
         const vRes = await insertVoucherDb({
           cafe_id: resolvedCafeId,
           customer_id: resolvedCustomerId,
@@ -2893,38 +2951,66 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         });
 
         if (vRes.error || !vRes.data) {
-          console.error('[WAFR] redeemMerchantPointsVoucher failed:', vRes.error);
+          const reason = [vRes.error?.code, vRes.error?.message]
+            .filter((part): part is string => Boolean(part && part.trim()))
+            .join(' — ');
+          console.warn('[WAFR] redeemMerchantPointsVoucher failed:', {
+            businessId: resolvedCafeId,
+            customerId: resolvedCustomerId,
+            targetPoints,
+            customerPoints: cafePointsBalance,
+            error: vRes.error,
+          });
           notify(
             'فشل إصدار القسيمة',
-            'تعذر حفظ القسيمة حالياً، يرجى المحاولة مرة أخرى.',
+            `لم يتم خصم أي نقاط من رصيدك. السبب: ${reason || 'تعذر حفظ القسيمة في قاعدة البيانات.'}`,
             'warning'
           );
           return null;
         }
         voucherId = String(vRes.data.id);
 
-        const [cusRes, txRes] = await Promise.all([
-          updateCustomerDb(
-            resolvedCustomerId,
-            {
-              points_balance: Math.max(0, cafeCustomer.points - VOUCHER_TARGET_POINTS),
-              last_visit_at: issuedAtIso,
-            },
-            resolvedCafeId
-          ),
-          insertTransactionDb({
-            cafe_id: resolvedCafeId,
-            customer_id: resolvedCustomerId,
-            type: 'استبدال مكافأة',
-            points_delta: -VOUCHER_TARGET_POINTS,
-            note: txNote,
-          }),
-        ]);
+        // Step 2: Deduct points atomically (rollback voucher if balance update fails)
+        const cusRes = await updateCustomerDb(
+          resolvedCustomerId,
+          {
+            points_balance: nextPointsBalance,
+            last_visit_at: issuedAtIso,
+          },
+          resolvedCafeId
+        );
         if (cusRes.error) {
-          console.error('[WAFR] redeemMerchantPointsVoucher balance update failed:', cusRes.error);
+          await deleteVoucherDb(voucherId, resolvedCafeId);
+          const reason = [cusRes.error.code, cusRes.error.message]
+            .filter((part): part is string => Boolean(part && part.trim()))
+            .join(' — ');
+          console.warn('[WAFR] redeemMerchantPointsVoucher balance update failed — rolled back voucher:', {
+            voucherId,
+            businessId: resolvedCafeId,
+            customerId: resolvedCustomerId,
+            error: cusRes.error,
+          });
+          notify(
+            'فشل خصم النقاط وتم التراجع عن القسيمة',
+            `لم يتم خصم أي نقاط. السبب: ${reason || 'تعذر تحديث الرصيد.'}`,
+            'warning'
+          );
+          return null;
         }
+
+        // Step 3: Record audit transaction
+        const txRes = await insertTransactionDb({
+          cafe_id: resolvedCafeId,
+          customer_id: resolvedCustomerId,
+          type: 'استبدال مكافأة',
+          points_delta: -targetPoints,
+          note: txNote,
+        });
         if (txRes.error) {
-          console.error('[WAFR] redeemMerchantPointsVoucher tx insert failed:', txRes.error);
+          console.warn(
+            '[WAFR] redeemMerchantPointsVoucher tx insert failed (voucher & balance committed):',
+            txRes.error
+          );
         }
       }
 
@@ -2937,8 +3023,8 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         merchantName: merchant.name,
         imageUrl: merchant.rewardImageUrl,
         code,
-        qrPayload: `WAFR|VOUCHER|${code}|${merchant.shortCode || 'WFR'}|${VOUCHER_TARGET_POINTS}`,
-        pointsUsed: VOUCHER_TARGET_POINTS,
+        qrPayload: `WAFR|VOUCHER|${code}|${merchant.shortCode || 'WFR'}|${targetPoints}`,
+        pointsUsed: targetPoints,
         createdAt: `${date} ${time}`,
         expiresAt,
         status: 'جاهز للاستخدام',
@@ -2956,7 +3042,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         branch: merchant.name,
         employeeName: 'استبدال فوري',
         type: 'استبدال مكافأة',
-        pointsDelta: -VOUCHER_TARGET_POINTS,
+        pointsDelta: -targetPoints,
         note: txNote,
       };
 
@@ -2966,8 +3052,8 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           c.id === resolvedCustomerId && (!c.cafeId || c.cafeId === resolvedCafeId)
             ? {
                 ...c,
-                points: Math.max(0, c.points - VOUCHER_TARGET_POINTS),
-                totalSavedIqd: c.totalSavedIqd + VOUCHER_VALUE_IQD,
+                points: nextPointsBalance,
+                totalSavedIqd: (Number(c.totalSavedIqd) || 0) + (Number(VOUCHER_VALUE_IQD) || 0),
               }
             : c
         ),

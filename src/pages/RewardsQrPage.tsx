@@ -107,7 +107,7 @@ export function RewardsQrPage() {
   }
 
   const cafeCustomer = getCustomerRecordForCafe(selectedCafe.id);
-  const cafePoints = cafeCustomer?.points ?? 0;
+  const cafePoints = Number(cafeCustomer?.points ?? 0) || 0;
   const cafeMemberCode =
     cafeCustomer?.memberCode ||
     `WFR-${(selectedCafe.shortCode || 'USR').slice(0, 3)}-${(customerAuthProfile.phone || customerAuthProfile.id).slice(-4).toUpperCase()}`;
@@ -286,7 +286,8 @@ export function RewardsQrPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
               {filteredRewards.map((reward) => {
                 const isVoucherMode = reward.rewardMode === 'voucher';
-                const canAfford = isVoucherMode || cafePoints >= reward.pointsCost;
+                const rewardPoints = Math.max(0, Number(reward.pointsCost) || 0);
+                const canAfford = isVoucherMode || cafePoints >= rewardPoints;
                 return (
                   <article
                     key={reward.id}
@@ -352,7 +353,7 @@ export function RewardsQrPage() {
                             ? 'استلام القسيمة'
                             : canAfford
                               ? 'استبدال وإصدار QR'
-                              : `تحتاج ${(reward.pointsCost - cafePoints).toLocaleString('en-US')} نقطة`}
+                              : `تحتاج ${Math.max(0, rewardPoints - cafePoints).toLocaleString('en-US')} نقطة`}
                         </button>
                       </div>
                     </div>

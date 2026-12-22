@@ -902,7 +902,9 @@ export function CustomerWalletPage() {
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {cafePointRewards.map((reward) => {
-                    const canAfford = cafePoints >= reward.pointsCost;
+                    const rewardPoints = Math.max(0, Number(reward.pointsCost) || 0);
+                    const customerPointsNum = Number(cafePoints) || 0;
+                    const canAfford = customerPointsNum >= rewardPoints;
                     return (
                       <article
                         key={reward.id}
