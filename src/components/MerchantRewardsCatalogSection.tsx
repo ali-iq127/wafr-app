@@ -3,6 +3,7 @@ import {
   Award,
   Coins,
   Gift,
+  Loader2,
   Pencil,
   Plus,
   Power,
@@ -12,6 +13,11 @@ import {
 } from 'lucide-react';
 import {useWafr} from '../context/WafrContext';
 import {getPresetImageForRewardTitle} from '../data/demoData';
+import {
+  normalizeArabicDigits,
+  normalizePositiveInt,
+  rewardBelongsToCafe,
+} from '../lib/supabaseDb';
 import {Merchant, RewardItem, RewardMode} from '../types/wafr';
 import {RewardImagePicker} from './RewardImagePicker';
 import {SafeImage} from './SafeImage';
@@ -25,22 +31,28 @@ export function MerchantRewardsCatalogSection({
 }: MerchantRewardsCatalogSectionProps) {
   const {
     rewards,
+    branchesByMerchant,
     addMerchantReward,
     updateMerchantReward,
     toggleMerchantRewardActive,
     deleteMerchantReward,
   } = useWafr();
 
+  const merchantBranches = branchesByMerchant[merchant.id] || [];
+  const branchNameById = new Map(merchantBranches.map((b) => [b.id, b.name]));
+
   const [filterMode, setFilterMode] = useState<'الكل' | RewardMode>('الكل');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingReward, setEditingReward] = useState<RewardItem | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   // Form state
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [category, setCategory] = useState<RewardItem['category']>('مشروبات');
   const [rewardMode, setRewardMode] = useState<RewardMode>('points');
+  const [branchId, setBranchId] = useState('');
   const [pointsCost, setPointsCost] = useState('50');
   const [voucherLabel, setVoucherLabel] = useState('');
   const [stampsCost, setStampsCost] = useState('');
@@ -50,7 +62,7 @@ export function MerchantRewardsCatalogSection({
   const [imageIsCustom, setImageIsCustom] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const merchantRewards = rewards.filter((r) => r.merchantId === merchant.id);
+  const merchantRewards = rewards.filter((r) => rewardBelongsToCafe(r, merchant.id));
   const filteredRewards =
     filterMode === 'الكل'
       ? merchantRewards
@@ -64,6 +76,7 @@ export function MerchantRewardsCatalogSection({
     setDescription('');
     setCategory('مشروبات');
     setRewardMode('points');
+    setBranchId('');
     setPointsCost('50');
     setVoucherLabel('');
     setStampsCost('');
@@ -73,6 +86,7 @@ export function MerchantRewardsCatalogSection({
     setImageIsCustom(false);
     setFormError(null);
     setEditingReward(null);
+    setSubmitting(false);
   };
 
   const openAddModal = () => {
@@ -86,6 +100,7 @@ export function MerchantRewardsCatalogSection({
     setDescription(reward.description || '');
     setCategory(reward.category);
     setRewardMode(reward.rewardMode || 'points');
+    setBranchId(reward.branchId || '');
     setPointsCost(String(reward.pointsCost || 50));
     setVoucherLabel(reward.voucherLabel || '');
     setStampsCost(reward.stampsCost ? String(reward.stampsCost) : '');
@@ -94,11 +109,13 @@ export function MerchantRewardsCatalogSection({
     setImageUrl(reward.imageUrl || '');
     setImageIsCustom(Boolean(reward.imageUrl && reward.imageUrl.startsWith('http')));
     setFormError(null);
+    setSubmitting(false);
     setModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setFormError(null);
 
     const cleanedTitle = title.trim();
@@ -107,14 +124,17 @@ export function MerchantRewardsCatalogSection({
       return;
     }
 
-    const parsedPoints = Math.max(1, Math.round(Number(pointsCost) || 0));
-    const parsedStamps = stampsCost.trim()
-      ? Math.max(1, Math.round(Number(stampsCost) || 0))
-      : undefined;
+    const parsedPoints = normalizePositiveInt(pointsCost, 0);
+    const parsedStamps = stampsCost.trim() ? normalizePositiveInt(stampsCost, 0) : undefined;
+    const parsedValue = normalizePositiveInt(valueIqd, 5000);
     const cleanedVoucherLabel = voucherLabel.trim();
 
-    if (rewardMode === 'points' && parsedPoints <= 0) {
-      setFormError('يرجى تحديد عدد النقاط المطلوبة.');
+    if (rewardMode === 'points' && parsedPoints < 1) {
+      setFormError('يرجى إدخال عدد نقاط صحيح وموجب (أكبر من صفر).');
+      return;
+    }
+    if (rewardMode === 'voucher' && stampsCost.trim() && (!parsedStamps || parsedStamps < 1)) {
+      setFormError('يرجى إدخال عدد أختام صحيح وموجب (أكبر من صفر).');
       return;
     }
     if (rewardMode === 'voucher' && !cleanedVoucherLabel && !parsedStamps) {
@@ -128,6 +148,7 @@ export function MerchantRewardsCatalogSection({
         : undefined;
 
     const payload = {
+      branchId: branchId.trim() || null,
       title: cleanedTitle,
       description: description.trim(),
       category,
@@ -135,30 +156,35 @@ export function MerchantRewardsCatalogSection({
       pointsCost: rewardMode === 'points' ? parsedPoints : 0,
       stampsCost: rewardMode === 'voucher' ? parsedStamps : undefined,
       voucherLabel: resolvedVoucherLabel,
-      valueIqd: Math.max(500, Math.round(Number(valueIqd) || 5000)),
+      valueIqd: Math.max(500, parsedValue),
       isActive,
       imageUrl: imageUrl.trim() || undefined,
     };
 
-    if (editingReward) {
-      const ok = updateMerchantReward(editingReward.id, payload);
-      if (!ok) {
-        setFormError('تعذر تحديث المكافأة حالياً.');
-        return;
+    setSubmitting(true);
+    try {
+      if (editingReward) {
+        const result = await updateMerchantReward(editingReward.id, payload);
+        if (!result.ok) {
+          setFormError(result.error || 'تعذر تحديث المكافأة حالياً. يرجى المحاولة مرة أخرى.');
+          return;
+        }
+      } else {
+        const result = await addMerchantReward({
+          merchantId: merchant.id,
+          ...payload,
+        });
+        if (!result.ok) {
+          setFormError(result.error || 'تعذر إضافة المكافأة حالياً. يرجى المحاولة مرة أخرى.');
+          return;
+        }
       }
-    } else {
-      const created = addMerchantReward({
-        merchantId: merchant.id,
-        ...payload,
-      });
-      if (!created) {
-        setFormError('تعذر إضافة المكافأة حالياً.');
-        return;
-      }
-    }
 
-    resetForm();
-    setModalOpen(false);
+      resetForm();
+      setModalOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -292,8 +318,11 @@ export function MerchantRewardsCatalogSection({
                     )}
 
                     <p className="text-[11px] text-slate-400 tabular-nums">
-                      الفئة: {reward.category} · القيمة التقديرية:{' '}
-                      {reward.valueIqd.toLocaleString('en-US')} د.ع
+                      الفئة: {reward.category} ·{' '}
+                      {reward.branchId
+                        ? `الفرع: ${branchNameById.get(reward.branchId) || 'فرع محدد'}`
+                        : 'جميع الفروع'}{' '}
+                      · القيمة التقديرية: {reward.valueIqd.toLocaleString('en-US')} د.ع
                     </p>
                   </div>
                 </div>
@@ -396,7 +425,7 @@ export function MerchantRewardsCatalogSection({
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
               {formError && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
                   {formError}
@@ -483,6 +512,27 @@ export function MerchantRewardsCatalogSection({
                 </div>
               </div>
 
+              {/* Optional Branch Link */}
+              {merchantBranches.length > 0 && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    الفرع المرتبط بالمكافأة (اختياري)
+                  </label>
+                  <select
+                    value={branchId}
+                    onChange={(e) => setBranchId(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs text-[#071022]"
+                  >
+                    <option value="">جميع فروع {merchant.name}</option>
+                    {merchantBranches.map((branch) => (
+                      <option key={branch.id} value={branch.id}>
+                        {branch.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {/* Conditional Fields Based on Reward Mode */}
               {rewardMode === 'points' ? (
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl bg-[#F4F7FB] border border-slate-200 p-3.5">
@@ -491,11 +541,14 @@ export function MerchantRewardsCatalogSection({
                       عدد النقاط المطلوبة
                     </label>
                     <input
-                      type="number"
-                      min="1"
+                      type="text"
+                      inputMode="numeric"
                       required
                       value={pointsCost}
-                      onChange={(e) => setPointsCost(e.target.value)}
+                      onChange={(e) => {
+                        setPointsCost(normalizeArabicDigits(e.target.value));
+                        if (formError) setFormError(null);
+                      }}
                       placeholder="50"
                       className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-sm font-bold tabular-nums text-[#071022]"
                     />
@@ -520,11 +573,10 @@ export function MerchantRewardsCatalogSection({
                       القيمة التقديرية (د.ع)
                     </label>
                     <input
-                      type="number"
-                      min="500"
-                      step="500"
+                      type="text"
+                      inputMode="numeric"
                       value={valueIqd}
-                      onChange={(e) => setValueIqd(e.target.value)}
+                      onChange={(e) => setValueIqd(normalizeArabicDigits(e.target.value))}
                       className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-xs tabular-nums text-[#071022]"
                     />
                   </div>
@@ -551,11 +603,13 @@ export function MerchantRewardsCatalogSection({
                       عدد الأختام (اختياري)
                     </label>
                     <input
-                      type="number"
-                      min="1"
-                      max="50"
+                      type="text"
+                      inputMode="numeric"
                       value={stampsCost}
-                      onChange={(e) => setStampsCost(e.target.value)}
+                      onChange={(e) => {
+                        setStampsCost(normalizeArabicDigits(e.target.value));
+                        if (formError) setFormError(null);
+                      }}
                       placeholder="6"
                       className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-xs tabular-nums text-[#071022]"
                     />
@@ -580,11 +634,10 @@ export function MerchantRewardsCatalogSection({
                       القيمة التقديرية (د.ع)
                     </label>
                     <input
-                      type="number"
-                      min="500"
-                      step="500"
+                      type="text"
+                      inputMode="numeric"
                       value={valueIqd}
-                      onChange={(e) => setValueIqd(e.target.value)}
+                      onChange={(e) => setValueIqd(normalizeArabicDigits(e.target.value))}
                       className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-xs tabular-nums text-[#071022]"
                     />
                   </div>
@@ -631,12 +684,21 @@ export function MerchantRewardsCatalogSection({
               <div className="pt-2 flex items-center justify-end gap-2">
                 <button
                   type="submit"
-                  className="h-11 px-6 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] text-white text-sm font-semibold cursor-pointer"
+                  disabled={submitting}
+                  className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
                 >
-                  {editingReward ? 'حفظ التعديلات' : 'إضافة المكافأة'}
+                  {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {submitting
+                      ? 'جارٍ الحفظ...'
+                      : editingReward
+                        ? 'حفظ التعديلات'
+                        : 'إضافة المكافأة'}
+                  </span>
                 </button>
                 <button
                   type="button"
+                  disabled={submitting}
                   onClick={() => {
                     setModalOpen(false);
                     resetForm();

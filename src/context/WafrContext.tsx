@@ -60,6 +60,7 @@ import {
   fetchCustomersByUserDb,
   fetchPublicCafesDb,
   fetchQrAlertsDb,
+  fetchRewardsForPublicCafesDb,
   fetchUserBranchBindingDb,
   fetchUserProfileDb,
   fetchUserSessionTokenDb,
@@ -85,6 +86,8 @@ import {
   normalizeIraqPhoneLocal,
   normalizeIraqiGovernorate,
   normalizePasswordDigits,
+  normalizePositiveInt,
+  normalizeRewardItem,
   phonesMatchIraq,
   readCafeBranchesLocal,
   readQrAlertsLocal,
@@ -92,6 +95,7 @@ import {
   removeCafeBranchesLocal,
   resolveValidCafeUuid,
   resolveValidCustomerUuid,
+  rewardBelongsToCafe,
   saveCafeBranchesLocal,
   saveRewardToSupabaseDb,
   setActiveSessionTokenLocal,
@@ -338,6 +342,7 @@ interface WafrContextValue {
   ) => boolean;
   addMerchantReward: (input: {
     merchantId: string;
+    branchId?: string | null;
     title: string;
     description: string;
     category: RewardItem['category'];
@@ -348,10 +353,11 @@ interface WafrContextValue {
     valueIqd: number;
     isActive?: boolean;
     imageUrl?: string;
-  }) => RewardItem | null;
+  }) => Promise<{ok: boolean; reward?: RewardItem; error?: string}>;
   updateMerchantReward: (
     rewardId: string,
     input: {
+      branchId?: string | null;
       title: string;
       description: string;
       category: RewardItem['category'];
@@ -363,7 +369,7 @@ interface WafrContextValue {
       isActive?: boolean;
       imageUrl?: string;
     }
-  ) => boolean;
+  ) => Promise<{ok: boolean; error?: string}>;
   toggleMerchantRewardActive: (rewardId: string) => void;
   deleteMerchantReward: (rewardId: string) => void;
   renewMerchantSubscription: (
@@ -606,6 +612,11 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
             customersById.size > 0 ? Array.from(customersById.values()) : prev.customers;
 
           if (hydrated.connection.status === 'connected') {
+            const rewardsById = new Map<string, RewardItem>();
+            hydrated.rewards.forEach((rawReward) => {
+              const normalized = normalizeRewardItem(rawReward, rawReward.merchantId, merchantsById);
+              if (normalized) rewardsById.set(normalized.id, normalized);
+            });
             return {
               ...prev,
               merchants: nextMerchants,
@@ -615,7 +626,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               claimCodes: hydrated.claimCodes,
               vouchers: hydrated.vouchers,
               transactions: hydrated.transactions,
-              rewards: hydrated.rewards,
+              rewards: Array.from(rewardsById.values()),
             };
           }
 
@@ -1519,6 +1530,19 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         if (cancelled) return;
 
         const mappedRows = rows.map(mapDbCustomerToProfile);
+        const cafeIdsToFetchRewards = Array.from(
+          new Set([
+            ...publicCafes.map((c) => c.id),
+            ...mappedRows.map((c) => c.cafeId || '').filter(Boolean),
+          ])
+        );
+        const publicMerchantsById = new Map(publicCafes.map((c) => [c.id, c]));
+        const fetchedCustomerRewards =
+          cafeIdsToFetchRewards.length > 0
+            ? await fetchRewardsForPublicCafesDb(cafeIdsToFetchRewards, publicMerchantsById)
+            : [];
+        if (cancelled) return;
+
         setState((prev) => {
           let changed = false;
           let nextMerchants = prev.merchants;
@@ -1572,8 +1596,43 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
             }
           }
 
+          let nextRewards = prev.rewards;
+          if (fetchedCustomerRewards.length > 0) {
+            const merchantsById = new Map(nextMerchants.map((m) => [m.id, m]));
+            const rewardsById = new Map<string, RewardItem>();
+            prev.rewards.forEach((r) => {
+              const norm = normalizeRewardItem(r, r.merchantId, merchantsById);
+              if (norm) rewardsById.set(norm.id, norm);
+            });
+            let rewardsChanged = false;
+            fetchedCustomerRewards.forEach((r) => {
+              const norm = normalizeRewardItem(r, r.merchantId, merchantsById);
+              if (!norm) return;
+              const existing = rewardsById.get(norm.id);
+              if (
+                !existing ||
+                existing.title !== norm.title ||
+                existing.pointsCost !== norm.pointsCost ||
+                existing.isActive !== norm.isActive ||
+                existing.merchantId !== norm.merchantId ||
+                existing.branchId !== norm.branchId ||
+                existing.rewardMode !== norm.rewardMode ||
+                existing.stampsCost !== norm.stampsCost ||
+                existing.voucherLabel !== norm.voucherLabel ||
+                existing.imageUrl !== norm.imageUrl
+              ) {
+                rewardsById.set(norm.id, norm);
+                rewardsChanged = true;
+              }
+            });
+            if (rewardsChanged) {
+              nextRewards = Array.from(rewardsById.values());
+              changed = true;
+            }
+          }
+
           return changed
-            ? {...prev, merchants: nextMerchants, customers: nextCustomers}
+            ? {...prev, merchants: nextMerchants, customers: nextCustomers, rewards: nextRewards}
             : prev;
         });
       } finally {
@@ -2245,7 +2304,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
     async (rewardId: string, expectedCafeId?: string) => {
       const reward = state.rewards.find((r) => r.id === rewardId);
       if (!reward) return null;
-      if (expectedCafeId && reward.merchantId !== expectedCafeId) {
+      if (expectedCafeId && !rewardBelongsToCafe(reward, expectedCafeId)) {
         notify(
           'عملية غير مسموحة',
           'لا يمكن استخدام نقاط نشاط تجاري لاستبدال مكافأة في نشاط تجاري آخر.',
@@ -3033,7 +3092,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         transactions: prev.transactions.filter((t) => t.merchantId !== merchantId),
         vouchers: prev.vouchers.filter((v) => v.merchantId !== merchantId),
         claimCodes: prev.claimCodes.filter((c) => c.merchantId !== merchantId),
-        rewards: prev.rewards.filter((r) => r.merchantId !== merchantId),
+        rewards: prev.rewards.filter((r) => !rewardBelongsToCafe(r, merchantId)),
         stampCards: prev.stampCards.filter((s) => s.merchantId !== merchantId),
       }));
 
@@ -3285,8 +3344,9 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   );
 
   const addMerchantReward = useCallback(
-    (input: {
+    async (input: {
       merchantId: string;
+      branchId?: string | null;
       title: string;
       description: string;
       category: RewardItem['category'];
@@ -3297,37 +3357,57 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       valueIqd: number;
       isActive?: boolean;
       imageUrl?: string;
-    }) => {
+    }): Promise<{ok: boolean; reward?: RewardItem; error?: string}> => {
       const role = authUserProfile?.role;
       const allowed =
         !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === input.merchantId);
       if (!allowed) {
-        notify('ليس لديك صلاحية إضافة مكافآت لهذا النشاط التجاري', undefined, 'warning');
-        return null;
+        const error = 'ليس لديك صلاحية إضافة مكافآت لهذا النشاط التجاري.';
+        notify(error, undefined, 'warning');
+        return {ok: false, error};
       }
 
       const merchant = state.merchants.find((m) => m.id === input.merchantId);
       const cleanedTitle = input.title.trim();
-      if (!merchant || !cleanedTitle) return null;
+      if (!merchant) {
+        const error = 'تعذر تحديد النشاط التجاري المختار. يرجى تحديث الصفحة والمحاولة مجدداً.';
+        notify(error, undefined, 'warning');
+        return {ok: false, error};
+      }
+      if (!cleanedTitle) {
+        return {ok: false, error: 'يرجى إدخال اسم المكافأة.'};
+      }
 
       const mode: RewardMode = input.rewardMode === 'voucher' ? 'voucher' : 'points';
+      const normalizedPoints = normalizePositiveInt(input.pointsCost, 0);
+      const normalizedStamps = normalizePositiveInt(input.stampsCost, 0);
+      const normalizedValue = normalizePositiveInt(input.valueIqd, 5000);
+      const normalizedBranchId =
+        typeof input.branchId === 'string' && input.branchId.trim() ? input.branchId.trim() : null;
+
+      if (mode === 'points' && normalizedPoints < 1) {
+        return {ok: false, error: 'يرجى إدخال عدد نقاط صحيح وموجب (أكبر من صفر).'};
+      }
+      if (mode === 'voucher' && !input.voucherLabel?.trim() && normalizedStamps < 1) {
+        return {ok: false, error: 'يرجى تحديد عدد الأختام المطلوبة أو وصف القسيمة.'};
+      }
+
       const cleanedImage =
         input.imageUrl?.trim() || getPresetImageForRewardTitle(cleanedTitle) || undefined;
       const newReward: RewardItem = {
         id: `rew-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`,
         merchantId: merchant.id,
+        businessId: merchant.id,
+        branchId: normalizedBranchId,
         merchantName: merchant.name,
         title: cleanedTitle,
         description: input.description.trim(),
         category: input.category,
         rewardMode: mode,
-        pointsCost: mode === 'points' ? Math.max(1, Math.round(input.pointsCost || 50)) : 0,
-        stampsCost:
-          mode === 'voucher' && input.stampsCost && input.stampsCost > 0
-            ? Math.round(input.stampsCost)
-            : undefined,
+        pointsCost: mode === 'points' ? normalizedPoints : 0,
+        stampsCost: mode === 'voucher' && normalizedStamps > 0 ? normalizedStamps : undefined,
         voucherLabel: mode === 'voucher' ? input.voucherLabel?.trim() || undefined : undefined,
-        valueIqd: Math.max(500, Math.round(input.valueIqd || 5000)),
+        valueIqd: Math.max(500, normalizedValue),
         stockLeft: 99,
         validDays: 30,
         isActive: input.isActive !== false,
@@ -3336,36 +3416,39 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
       const updatedCafeRewards = [
         newReward,
-        ...state.rewards.filter((r) => r.merchantId === merchant.id),
+        ...state.rewards.filter((r) => rewardBelongsToCafe(r, merchant.id)),
       ];
+
+      const saveResult = await saveRewardToSupabaseDb('create', newReward, updatedCafeRewards);
+      if (saveResult.error) {
+        notify('تعذر حفظ المكافأة', saveResult.error, 'warning');
+        return {ok: false, error: saveResult.error};
+      }
+
+      const finalReward: RewardItem =
+        saveResult.persistedId && saveResult.persistedId !== newReward.id
+          ? {...newReward, id: saveResult.persistedId}
+          : newReward;
+
       setState((prev) => ({
         ...prev,
-        rewards: [newReward, ...prev.rewards],
+        rewards: [
+          finalReward,
+          ...prev.rewards.filter((r) => r.id !== newReward.id && r.id !== finalReward.id),
+        ],
       }));
 
-      void saveRewardToSupabaseDb('create', newReward, updatedCafeRewards).then(
-        ({persistedId}) => {
-          if (persistedId && persistedId !== newReward.id) {
-            setState((prev) => ({
-              ...prev,
-              rewards: prev.rewards.map((r) =>
-                r.id === newReward.id ? {...r, id: persistedId} : r
-              ),
-            }));
-          }
-        }
-      );
-
       notify('تمت إضافة المكافأة للكتالوج بنجاح', `${cleanedTitle} · ${merchant.name}`, 'success');
-      return newReward;
+      return {ok: true, reward: finalReward};
     },
     [authUserProfile?.cafeId, authUserProfile?.role, notify, state.merchants, state.rewards]
   );
 
   const updateMerchantReward = useCallback(
-    (
+    async (
       rewardId: string,
       input: {
+        branchId?: string | null;
         title: string;
         description: string;
         category: RewardItem['category'];
@@ -3377,51 +3460,77 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         isActive?: boolean;
         imageUrl?: string;
       }
-    ) => {
+    ): Promise<{ok: boolean; error?: string}> => {
       const target = state.rewards.find((r) => r.id === rewardId);
-      if (!target) return false;
+      if (!target) {
+        return {ok: false, error: 'لم يتم العثور على المكافأة المطلوبة.'};
+      }
 
+      const targetCafeId = target.merchantId || target.businessId || '';
       const role = authUserProfile?.role;
       const allowed =
-        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === target.merchantId);
+        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === targetCafeId);
       if (!allowed) {
-        notify('ليس لديك صلاحية تعديل مكافآت هذا النشاط التجاري', undefined, 'warning');
-        return false;
+        const error = 'ليس لديك صلاحية تعديل مكافآت هذا النشاط التجاري.';
+        notify(error, undefined, 'warning');
+        return {ok: false, error};
       }
 
       const cleanedTitle = input.title.trim();
-      if (!cleanedTitle) return false;
+      if (!cleanedTitle) return {ok: false, error: 'يرجى إدخال اسم المكافأة.'};
 
       const mode: RewardMode = input.rewardMode === 'voucher' ? 'voucher' : 'points';
+      const normalizedPoints = normalizePositiveInt(input.pointsCost, 0);
+      const normalizedStamps = normalizePositiveInt(input.stampsCost, 0);
+      const normalizedValue = normalizePositiveInt(input.valueIqd, 5000);
+      const normalizedBranchId =
+        input.branchId !== undefined
+          ? typeof input.branchId === 'string' && input.branchId.trim()
+            ? input.branchId.trim()
+            : null
+          : target.branchId ?? null;
+
+      if (mode === 'points' && normalizedPoints < 1) {
+        return {ok: false, error: 'يرجى إدخال عدد نقاط صحيح وموجب (أكبر من صفر).'};
+      }
+      if (mode === 'voucher' && !input.voucherLabel?.trim() && normalizedStamps < 1) {
+        return {ok: false, error: 'يرجى تحديد عدد الأختام المطلوبة أو وصف القسيمة.'};
+      }
+
       const updatedReward: RewardItem = {
         ...target,
+        merchantId: targetCafeId,
+        businessId: targetCafeId,
+        branchId: normalizedBranchId,
         title: cleanedTitle,
         description: input.description.trim(),
         category: input.category,
         rewardMode: mode,
-        pointsCost: mode === 'points' ? Math.max(1, Math.round(input.pointsCost || 50)) : 0,
-        stampsCost:
-          mode === 'voucher' && input.stampsCost && input.stampsCost > 0
-            ? Math.round(input.stampsCost)
-            : undefined,
+        pointsCost: mode === 'points' ? normalizedPoints : 0,
+        stampsCost: mode === 'voucher' && normalizedStamps > 0 ? normalizedStamps : undefined,
         voucherLabel: mode === 'voucher' ? input.voucherLabel?.trim() || undefined : undefined,
-        valueIqd: Math.max(500, Math.round(input.valueIqd || 5000)),
+        valueIqd: Math.max(500, normalizedValue),
         isActive: typeof input.isActive === 'boolean' ? input.isActive : target.isActive !== false,
         imageUrl: input.imageUrl?.trim() || getPresetImageForRewardTitle(cleanedTitle) || undefined,
       };
 
       const updatedCafeRewards = state.rewards
-        .filter((r) => r.merchantId === target.merchantId)
+        .filter((r) => rewardBelongsToCafe(r, targetCafeId))
         .map((r) => (r.id === rewardId ? updatedReward : r));
+
+      const saveResult = await saveRewardToSupabaseDb('update', updatedReward, updatedCafeRewards);
+      if (saveResult.error) {
+        notify('تعذر تحديث المكافأة', saveResult.error, 'warning');
+        return {ok: false, error: saveResult.error};
+      }
 
       setState((prev) => ({
         ...prev,
         rewards: prev.rewards.map((r) => (r.id === rewardId ? updatedReward : r)),
       }));
 
-      void saveRewardToSupabaseDb('update', updatedReward, updatedCafeRewards);
       notify('تم تحديث المكافأة بنجاح', cleanedTitle, 'success');
-      return true;
+      return {ok: true};
     },
     [authUserProfile?.cafeId, authUserProfile?.role, notify, state.rewards]
   );
@@ -3431,18 +3540,24 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       const target = state.rewards.find((r) => r.id === rewardId);
       if (!target) return;
 
+      const targetCafeId = target.merchantId || target.businessId || '';
       const role = authUserProfile?.role;
       const allowed =
-        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === target.merchantId);
+        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === targetCafeId);
       if (!allowed) {
         notify('ليس لديك صلاحية تعديل هذه المكافأة', undefined, 'warning');
         return;
       }
 
       const nextActive = target.isActive === false;
-      const updatedReward: RewardItem = {...target, isActive: nextActive};
+      const updatedReward: RewardItem = {
+        ...target,
+        merchantId: targetCafeId,
+        businessId: targetCafeId,
+        isActive: nextActive,
+      };
       const updatedCafeRewards = state.rewards
-        .filter((r) => r.merchantId === target.merchantId)
+        .filter((r) => rewardBelongsToCafe(r, targetCafeId))
         .map((r) => (r.id === rewardId ? updatedReward : r));
 
       setState((prev) => ({
@@ -3450,12 +3565,21 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         rewards: prev.rewards.map((r) => (r.id === rewardId ? updatedReward : r)),
       }));
 
-      void saveRewardToSupabaseDb('update', updatedReward, updatedCafeRewards);
-      notify(
-        nextActive ? `تم تفعيل مكافأة ${target.title}` : `تم إيقاف مكافأة ${target.title}`,
-        nextActive ? 'ظاهرة الآن في محفظة الزبائن' : 'تم إخفاؤها مؤقتاً من محفظة الزبائن',
-        'info'
-      );
+      void saveRewardToSupabaseDb('update', updatedReward, updatedCafeRewards).then((res) => {
+        if (res.error) {
+          setState((prev) => ({
+            ...prev,
+            rewards: prev.rewards.map((r) => (r.id === rewardId ? target : r)),
+          }));
+          notify('تعذر تحديث حالة المكافأة', res.error, 'warning');
+        } else {
+          notify(
+            nextActive ? `تم تفعيل مكافأة ${target.title}` : `تم إيقاف مكافأة ${target.title}`,
+            nextActive ? 'ظاهرة الآن في محفظة الزبائن' : 'تم إخفاؤها مؤقتاً من محفظة الزبائن',
+            'info'
+          );
+        }
+      });
     },
     [authUserProfile?.cafeId, authUserProfile?.role, notify, state.rewards]
   );
@@ -3465,16 +3589,17 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       const target = state.rewards.find((r) => r.id === rewardId);
       if (!target) return;
 
+      const targetCafeId = target.merchantId || target.businessId || '';
       const role = authUserProfile?.role;
       const allowed =
-        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === target.merchantId);
+        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === targetCafeId);
       if (!allowed) {
         notify('ليس لديك صلاحية حذف هذه المكافأة', undefined, 'warning');
         return;
       }
 
       const remainingCafeRewards = state.rewards.filter(
-        (r) => r.merchantId === target.merchantId && r.id !== rewardId
+        (r) => rewardBelongsToCafe(r, targetCafeId) && r.id !== rewardId
       );
 
       setState((prev) => ({
@@ -3482,8 +3607,17 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         rewards: prev.rewards.filter((r) => r.id !== rewardId),
       }));
 
-      void deleteRewardFromSupabaseDb(target.merchantId, rewardId, remainingCafeRewards);
-      notify('تم حذف المكافأة', target.title, 'info');
+      void deleteRewardFromSupabaseDb(targetCafeId, rewardId, remainingCafeRewards).then((res) => {
+        if (!res.ok && res.error) {
+          setState((prev) => ({
+            ...prev,
+            rewards: [target, ...prev.rewards],
+          }));
+          notify('تعذر حذف المكافأة', res.error, 'warning');
+        } else {
+          notify('تم حذف المكافأة', target.title, 'info');
+        }
+      });
     },
     [authUserProfile?.cafeId, authUserProfile?.role, notify, state.rewards]
   );

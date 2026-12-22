@@ -40,6 +40,7 @@ import {QrMatrix} from '../components/QrMatrix';
 import {SafeImage} from '../components/SafeImage';
 import {CustomerAuthView} from '../components/CustomerAuthView';
 import {CustomerBusinessesHub} from '../components/CustomerBusinessesHub';
+import {rewardBelongsToCafe} from '../lib/supabaseDb';
 import {ActiveVoucher} from '../types/wafr';
 
 export function CustomerWalletPage() {
@@ -168,7 +169,7 @@ export function CustomerWalletPage() {
   const customerTransactions = getCustomerTransactionsForCafe(selectedCafe.id).slice(0, 8);
   const cafeStampCards = stampCards.filter((card) => card.merchantId === selectedCafe.id);
   const cafeActiveRewards = rewards.filter(
-    (r) => r.merchantId === selectedCafe.id && r.isActive !== false
+    (r) => rewardBelongsToCafe(r, selectedCafe.id) && r.isActive !== false
   );
   const cafePointRewards = cafeActiveRewards.filter((r) => (r.rewardMode || 'points') === 'points');
   const cafeVoucherRewards = cafeActiveRewards.filter((r) => r.rewardMode === 'voucher');
@@ -810,8 +811,8 @@ export function CustomerWalletPage() {
             </p>
           </div>
           {cafeActiveRewards.length > 0 && (
-            <span className="inline-flex items-center self-start sm:self-center px-3 py-1 rounded-full bg-[#EEF4FF] text-[#1D63ED] text-xs font-bold tabular-nums">
-              {cafeActiveRewards.length} مكافأة متاحة
+            <span className="inline-flex items-center self-start sm:self-center px-3 py-1 rounded-lg bg-[#EEF4FF] text-[#1D63ED] text-xs font-bold tabular-nums">
+              {cafeActiveRewards.length} مكافأة مفعّلة
             </span>
           )}
         </div>
@@ -844,7 +845,7 @@ export function CustomerWalletPage() {
                         className="rounded-2xl border border-slate-200 bg-[#F8FAFC] overflow-hidden flex flex-col justify-between"
                       >
                         <div>
-                          <div className="aspect-[16/9] w-full bg-[#071022] overflow-hidden">
+                          <div className="aspect-[16/9] w-full bg-[#071022] overflow-hidden relative">
                             <SafeImage
                               src={reward.imageUrl || selectedCafe.rewardImageUrl}
                               alt={reward.title}
@@ -852,6 +853,15 @@ export function CustomerWalletPage() {
                               fallbackIcon="gift"
                               className="w-full h-full object-cover"
                             />
+                            <span
+                              className={`absolute top-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[11px] font-bold backdrop-blur-xs ${
+                                canAfford
+                                  ? 'bg-emerald-600/95 text-white'
+                                  : 'bg-amber-600/95 text-white'
+                              }`}
+                            >
+                              {canAfford ? 'جاهزة' : 'غير متاحة لعدم كفاية الرصيد'}
+                            </span>
                           </div>
                           <div className="p-4 space-y-1.5">
                             <div className="flex items-start justify-between gap-2">
@@ -911,7 +921,7 @@ export function CustomerWalletPage() {
                         className="rounded-2xl border border-[#1D63ED]/20 bg-[#EEF4FF]/50 overflow-hidden flex flex-col justify-between"
                       >
                         <div>
-                          <div className="aspect-[16/9] w-full bg-[#071022] overflow-hidden">
+                          <div className="aspect-[16/9] w-full bg-[#071022] overflow-hidden relative">
                             <SafeImage
                               src={reward.imageUrl || selectedCafe.rewardImageUrl}
                               alt={reward.title}
@@ -919,6 +929,9 @@ export function CustomerWalletPage() {
                               fallbackIcon="gift"
                               className="w-full h-full object-cover"
                             />
+                            <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600/95 text-white backdrop-blur-xs">
+                              جاهزة
+                            </span>
                           </div>
                           <div className="p-4 space-y-1.5">
                             <div className="flex items-start justify-between gap-2">

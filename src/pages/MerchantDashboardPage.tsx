@@ -27,6 +27,7 @@ import {
   getPresetImageForRewardTitle,
 } from '../data/demoData';
 import {DualBarChart} from '../components/Charts';
+import {normalizeArabicDigits, normalizePositiveInt} from '../lib/supabaseDb';
 import {MerchantClaimCodesSection} from '../components/MerchantClaimCodesSection';
 import {MerchantBirthdaySection} from '../components/MerchantBirthdaySection';
 import {MerchantRewardsCatalogSection} from '../components/MerchantRewardsCatalogSection';
@@ -103,6 +104,8 @@ export function MerchantDashboardPage() {
   const [newRewardDesc, setNewRewardDesc] = useState('');
   const [newRewardImage, setNewRewardImage] = useState(getPresetImageForRewardTitle('قهوة مجانية ☕') || '');
   const [newRewardImageCustom, setNewRewardImageCustom] = useState(false);
+  const [newRewardSubmitting, setNewRewardSubmitting] = useState(false);
+  const [newRewardError, setNewRewardError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!activeMerchant) return;
@@ -162,26 +165,47 @@ export function MerchantDashboardPage() {
     });
   };
 
-  const handleCreateNewReward = (e: React.FormEvent) => {
+  const handleCreateNewReward = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newRewardTitle.trim()) return;
-    const created = addMerchantReward({
-      merchantId: activeMerchant.id,
-      title: newRewardTitle.trim(),
-      description: newRewardDesc.trim(),
-      category: newRewardCategory,
-      pointsCost: Number(newRewardPoints) || 500,
-      valueIqd: Number(newRewardValueIqd) || 5000,
-      imageUrl: newRewardImage,
-    });
-    if (created) {
+    if (newRewardSubmitting) return;
+    setNewRewardError(null);
+    if (!newRewardTitle.trim()) {
+      setNewRewardError('يرجى إدخال اسم المكافأة.');
+      return;
+    }
+    const parsedPoints = normalizePositiveInt(newRewardPoints, 0);
+    if (parsedPoints < 1) {
+      setNewRewardError('يرجى إدخال عدد نقاط صحيح وموجب (أكبر من صفر).');
+      return;
+    }
+    const parsedValue = normalizePositiveInt(newRewardValueIqd, 5000);
+
+    setNewRewardSubmitting(true);
+    try {
+      const result = await addMerchantReward({
+        merchantId: activeMerchant.id,
+        title: newRewardTitle.trim(),
+        description: newRewardDesc.trim(),
+        category: newRewardCategory,
+        pointsCost: parsedPoints,
+        valueIqd: Math.max(500, parsedValue),
+        isActive: true,
+        imageUrl: newRewardImage,
+      });
+      if (!result.ok) {
+        setNewRewardError(result.error || 'تعذر حفظ المكافأة حالياً. يرجى المحاولة مرة أخرى.');
+        return;
+      }
       setNewRewardTitle('');
       setNewRewardDesc('');
       setNewRewardPoints('500');
       setNewRewardValueIqd('5000');
       setNewRewardImage(getPresetImageForRewardTitle('قهوة مجانية ☕') || '');
       setNewRewardImageCustom(false);
+      setNewRewardError(null);
       setNewRewardModalOpen(false);
+    } finally {
+      setNewRewardSubmitting(false);
     }
   };
 
@@ -870,7 +894,12 @@ export function MerchantDashboardPage() {
               </button>
             </div>
 
-            <form onSubmit={handleCreateNewReward} className="space-y-5">
+            <form onSubmit={(e) => void handleCreateNewReward(e)} className="space-y-5">
+              {newRewardError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+                  {newRewardError}
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start">
                 <div className="sm:col-span-5 aspect-[4/3] rounded-xl overflow-hidden bg-[#071022]">
                   <SafeImage
@@ -925,11 +954,13 @@ export function MerchantDashboardPage() {
                         التكلفة (نقطة)
                       </label>
                       <input
-                        type="number"
-                        min="50"
-                        step="50"
+                        type="text"
+                        inputMode="numeric"
                         value={newRewardPoints}
-                        onChange={(e) => setNewRewardPoints(e.target.value)}
+                        onChange={(e) => {
+                          setNewRewardPoints(normalizeArabicDigits(e.target.value));
+                          if (newRewardError) setNewRewardError(null);
+                        }}
                         className="w-full h-10 px-2.5 rounded-lg border border-slate-200 text-xs tabular-nums"
                       />
                     </div>
@@ -938,11 +969,10 @@ export function MerchantDashboardPage() {
                         القيمة (د.ع)
                       </label>
                       <input
-                        type="number"
-                        min="1000"
-                        step="500"
+                        type="text"
+                        inputMode="numeric"
                         value={newRewardValueIqd}
-                        onChange={(e) => setNewRewardValueIqd(e.target.value)}
+                        onChange={(e) => setNewRewardValueIqd(normalizeArabicDigits(e.target.value))}
                         className="w-full h-10 px-2.5 rounded-lg border border-slate-200 text-xs tabular-nums"
                       />
                     </div>
@@ -986,9 +1016,10 @@ export function MerchantDashboardPage() {
               <div className="pt-2 flex gap-2">
                 <button
                   type="submit"
-                  className="flex-1 h-11 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] text-white text-sm font-semibold cursor-pointer"
+                  disabled={newRewardSubmitting}
+                  className="flex-1 h-11 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
                 >
-                  حفظ وإضافة للكتالوج
+                  {newRewardSubmitting ? 'جارٍ الحفظ...' : 'حفظ وإضافة للكتالوج'}
                 </button>
                 <button
                   type="button"

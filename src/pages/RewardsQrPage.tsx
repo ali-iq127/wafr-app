@@ -4,6 +4,7 @@ import {useWafr} from '../context/WafrContext';
 import {QrMatrix} from '../components/QrMatrix';
 import {SafeImage} from '../components/SafeImage';
 import {CustomerAuthView} from '../components/CustomerAuthView';
+import {rewardBelongsToCafe} from '../lib/supabaseDb';
 import {ActiveVoucher, RewardCategory} from '../types/wafr';
 
 const CATEGORIES: RewardCategory[] = ['الكل', 'مشروبات', 'مأكولات', 'خصومات', 'خدمات'];
@@ -77,7 +78,7 @@ export function RewardsQrPage() {
     `WFR-${(selectedCafe.shortCode || 'USR').slice(0, 3)}-${(customerAuthProfile.phone || customerAuthProfile.id).slice(-4).toUpperCase()}`;
   const cafeVouchers = getCustomerVouchersForCafe(selectedCafe.id);
   const cafeRewards = rewards.filter(
-    (r) => r.merchantId === selectedCafe.id && r.isActive !== false
+    (r) => rewardBelongsToCafe(r, selectedCafe.id) && r.isActive !== false
   );
 
   const formattedTimer = `${String(Math.floor(countdown / 60)).padStart(2, '0')}:${String(
@@ -187,7 +188,7 @@ export function RewardsQrPage() {
                     key={reward.id}
                     className="bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col"
                   >
-                    <div className="aspect-[16/9] w-full bg-[#071022] overflow-hidden">
+                    <div className="aspect-[16/9] w-full bg-[#071022] overflow-hidden relative">
                       <SafeImage
                         src={reward.imageUrl || selectedCafe.rewardImageUrl}
                         alt={reward.title}
@@ -195,6 +196,15 @@ export function RewardsQrPage() {
                         fallbackIcon="gift"
                         className="w-full h-full object-cover"
                       />
+                      <span
+                        className={`absolute top-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[11px] font-bold backdrop-blur-xs ${
+                          canAfford
+                            ? 'bg-emerald-600/95 text-white'
+                            : 'bg-amber-600/95 text-white'
+                        }`}
+                      >
+                        {canAfford ? 'جاهزة' : 'غير متاحة لعدم كفاية الرصيد'}
+                      </span>
                     </div>
                     <div className="p-5 flex-1 flex flex-col justify-between gap-4">
                       <div>
@@ -231,14 +241,14 @@ export function RewardsQrPage() {
                           className={`px-4 py-2.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                             canAfford
                               ? 'bg-[#1D63ED] hover:bg-[#2E73F7] text-white cursor-pointer'
-                              : 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                              : 'bg-slate-100 text-slate-500 cursor-not-allowed'
                           }`}
                         >
                           {isVoucherMode
                             ? 'استلام القسيمة'
                             : canAfford
                               ? 'استبدال وإصدار QR'
-                              : 'رصيد غير كافٍ'}
+                              : `تحتاج ${(reward.pointsCost - cafePoints).toLocaleString('en-US')} نقطة`}
                         </button>
                       </div>
                     </div>

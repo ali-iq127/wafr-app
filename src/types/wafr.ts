@@ -157,6 +157,8 @@ export type RewardMode = 'points' | 'voucher';
 export interface RewardItem {
   id: string;
   merchantId: string;
+  businessId?: string;
+  branchId?: string | null;
   merchantName: string;
   title: string;
   description: string;
