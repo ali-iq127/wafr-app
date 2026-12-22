@@ -111,6 +111,15 @@ import {
   verifyAndConsumeClaimCodeDb,
   verifyBranchGeofence,
 } from '../lib/supabaseDb';
+import {
+  RewardsSubView,
+  clearCustomerNavHash,
+  clearCustomerNavState,
+  customerTabToRoute,
+  readInitialCustomerNav,
+  routeToCustomerTab,
+  saveCustomerNavState,
+} from '../lib/customerNavState';
 
 interface ToastMessage {
   id: number;
@@ -216,6 +225,10 @@ interface WafrContextValue {
   clearCustomerAuthError: () => void;
   selectedCustomerCafeId: string | null;
   setSelectedCustomerCafeId: (cafeId: string | null) => void;
+  selectedCustomerBranchId: string | null;
+  setSelectedCustomerBranchId: (branchId: string | null) => void;
+  rewardsSubView: RewardsSubView;
+  setRewardsSubView: (view: RewardsSubView) => void;
   pendingQrCafeId: string | null;
   pendingQrBranchName: string | null;
   pendingQrConfirm: PendingQrConfirm | null;
@@ -258,6 +271,11 @@ interface WafrContextValue {
   supabaseConnection: SupabaseConnectionState;
   cafesEmpty: boolean;
   isSyncingSupabase: boolean;
+  rewardsRefreshing: boolean;
+  refreshRewards: (
+    cafeId?: string,
+    options?: {forceRemote?: boolean; notifyOnSuccess?: boolean}
+  ) => Promise<void>;
   refreshFromSupabase: (customerOverride?: CustomerAuthProfile | null) => Promise<void>;
   createDemoCafeInSupabase: () => Promise<boolean>;
   toast: ToastMessage | null;
@@ -488,9 +506,15 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   >({});
   const [isJoiningFromQr, setIsJoiningFromQr] = useState(false);
   const processedQrKeyRef = useRef<string | null>(null);
-  const [route, setRouteRaw] = useState<AppRoute>(() =>
-    readInitialQrCafeId() ? 'customer' : 'landing'
-  );
+  const initialQrCafeIdRef = useRef<string | null>(readInitialQrCafeId());
+  const initialCustomerNavRef = useRef(readInitialCustomerNav());
+  const userNavigatedRef = useRef(false);
+  const restoredNavUserIdRef = useRef<string | null>(null);
+  const [route, setRouteRaw] = useState<AppRoute>(() => {
+    if (initialQrCafeIdRef.current) return 'customer';
+    const restoredRoute = customerTabToRoute(initialCustomerNavRef.current?.activeCustomerTab);
+    return restoredRoute || 'landing';
+  });
   const [authUserProfile, setAuthUserProfile] = useState<AuthUserProfile | null>(null);
   const [customerAuthProfile, setCustomerAuthProfile] = useState<CustomerAuthProfile | null>(null);
   const [customerMembershipsLoading, setCustomerMembershipsLoading] = useState(false);
@@ -501,7 +525,55 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   }, [customerAuthProfile]);
   const [customerAuthError, setCustomerAuthError] = useState<string | null>(null);
   const clearCustomerAuthError = useCallback(() => setCustomerAuthError(null), []);
-  const [selectedCustomerCafeId, setSelectedCustomerCafeId] = useState<string | null>(null);
+  const SELECTED_CAFE_SESSION_KEY = 'wafr_selected_customer_cafe_id_v1';
+  const [selectedCustomerCafeId, setSelectedCustomerCafeIdRaw] = useState<string | null>(() => {
+    if (initialQrCafeIdRef.current) return null;
+    if (initialCustomerNavRef.current?.activeBusinessId) {
+      return initialCustomerNavRef.current.activeBusinessId;
+    }
+    if (typeof window === 'undefined') return null;
+    try {
+      const saved = window.sessionStorage.getItem(SELECTED_CAFE_SESSION_KEY)?.trim();
+      return saved || null;
+    } catch {
+      return null;
+    }
+  });
+  const selectedCustomerCafeIdRef = useRef<string | null>(selectedCustomerCafeId);
+  useEffect(() => {
+    selectedCustomerCafeIdRef.current = selectedCustomerCafeId;
+  }, [selectedCustomerCafeId]);
+  const [selectedCustomerBranchId, setSelectedCustomerBranchIdRaw] = useState<string | null>(() => {
+    const qrBranch = readInitialQrBranchId();
+    if (qrBranch) return qrBranch;
+    return initialCustomerNavRef.current?.activeBranchId || null;
+  });
+  const setSelectedCustomerBranchId = useCallback((branchId: string | null) => {
+    const cleaned = branchId?.trim() || null;
+    setSelectedCustomerBranchIdRaw(cleaned);
+  }, []);
+  const [rewardsSubView, setRewardsSubView] = useState<RewardsSubView>(
+    () => initialCustomerNavRef.current?.rewardsView || 'catalog'
+  );
+  const setSelectedCustomerCafeId = useCallback((cafeId: string | null) => {
+    const cleaned = cafeId?.trim() || null;
+    const prevCafeId = selectedCustomerCafeIdRef.current;
+    selectedCustomerCafeIdRef.current = cleaned;
+    setSelectedCustomerCafeIdRaw(cleaned);
+    if (!cleaned || (prevCafeId && prevCafeId.toLowerCase() !== cleaned.toLowerCase())) {
+      setSelectedCustomerBranchIdRaw(null);
+    }
+    if (typeof window === 'undefined') return;
+    try {
+      if (cleaned) {
+        window.sessionStorage.setItem(SELECTED_CAFE_SESSION_KEY, cleaned);
+      } else {
+        window.sessionStorage.removeItem(SELECTED_CAFE_SESSION_KEY);
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, []);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const clearAuthError = useCallback(() => setAuthError(null), []);
@@ -516,6 +588,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   });
   const [cafesEmpty, setCafesEmpty] = useState(false);
   const [isSyncingSupabase, setIsSyncingSupabase] = useState(false);
+  const [rewardsRefreshing, setRewardsRefreshing] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [pushPermission, setPushPermission] = useState<PushPermissionStatus>(() =>
     getBrowserNotificationPermission()
@@ -659,6 +732,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
   const setRoute = useCallback(
     (next: AppRoute) => {
+      userNavigatedRef.current = true;
       if (authUserProfile) {
         if (authUserProfile.role === 'staff' && (next === 'admin' || next === 'merchant')) {
           setRouteRaw('employee');
@@ -671,10 +745,25 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           return;
         }
       }
+      if (next === 'landing') {
+        clearCustomerNavHash();
+        if (!authUserProfile) {
+          saveCustomerNavState(
+            {
+              activeBusinessId: selectedCustomerCafeIdRef.current,
+              activeBranchId: selectedCustomerBranchId,
+              activeCustomerTab: null,
+              rewardsView: rewardsSubView,
+              updatedAt: Date.now(),
+            },
+            customerAuthProfileRef.current?.id
+          );
+        }
+      }
       setRouteRaw(next);
       window.scrollTo({top: 0, behavior: 'smooth'});
     },
-    [authUserProfile]
+    [authUserProfile, rewardsSubView, selectedCustomerBranchId]
   );
 
   // Helper to build a customer profile strictly from authenticated Supabase user metadata
@@ -843,13 +932,12 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
     const {data: listener} = supabase.auth.onAuthStateChange((event, session) => {
       if (!active) return;
-      if (event === 'SIGNED_OUT' || !session?.user) {
+      if (event === 'SIGNED_OUT') {
         setAuthUserProfile(null);
         setCustomerAuthProfile(null);
-        setSelectedCustomerCafeId(null);
         return;
       }
-      if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+      if ((event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.user) {
         void loadSessionProfile(session);
       }
     });
@@ -1036,9 +1124,22 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         setAuthError(null);
         setCustomerAuthProfile(profile);
         setCustomerAuthError(null);
-        setSelectedCustomerCafeId(null);
+        const savedNav = !pendingQrCafeId ? readInitialCustomerNav(profile.id) : null;
+        restoredNavUserIdRef.current = profile.id;
+        if (!pendingQrCafeId && savedNav?.activeBusinessId) {
+          setSelectedCustomerCafeId(savedNav.activeBusinessId);
+          setSelectedCustomerBranchId(savedNav.activeBranchId ?? null);
+          setRewardsSubView(savedNav.rewardsView ?? 'catalog');
+        } else {
+          setSelectedCustomerCafeId(null);
+          setSelectedCustomerBranchId(null);
+          setRewardsSubView('catalog');
+        }
         await refreshFromSupabase(profile);
-        setRouteRaw('customer');
+        const targetRoute = !pendingQrCafeId
+          ? customerTabToRoute(savedNav?.activeCustomerTab) || 'customer'
+          : 'customer';
+        setRouteRaw(targetRoute);
         window.scrollTo({top: 0, behavior: 'smooth'});
         setToast({
           id: Date.now(),
@@ -1054,7 +1155,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         return {ok: false, message};
       }
     },
-    [buildCustomerAuthProfile, refreshFromSupabase]
+    [
+      buildCustomerAuthProfile,
+      pendingQrCafeId,
+      refreshFromSupabase,
+      setSelectedCustomerBranchId,
+      setSelectedCustomerCafeId,
+    ]
   );
 
   const customerSignUp = useCallback(
@@ -1165,16 +1272,22 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   );
 
   const customerSignOut = useCallback(async () => {
+    const signingOutCustomerId = customerAuthProfileRef.current?.id;
     try {
       await supabase.auth.signOut();
     } catch {
       // Ignore network sign-out errors and clear local state
     }
+    clearCustomerNavState(signingOutCustomerId);
+    restoredNavUserIdRef.current = null;
+    userNavigatedRef.current = false;
     customerAuthProfileRef.current = null;
     setCustomerAuthProfile(null);
     setCustomerMembershipsLoading(false);
     setCustomerAuthError(null);
     setSelectedCustomerCafeId(null);
+    setSelectedCustomerBranchId(null);
+    setRewardsSubView('catalog');
     // Drop ephemeral local-only customer records so the next login strictly restores from DB
     setState((prev) => ({
       ...prev,
@@ -1187,7 +1300,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       title: 'تم تسجيل الخروج من حسابك بنجاح',
       tone: 'info',
     });
-  }, []);
+  }, [setSelectedCustomerBranchId, setSelectedCustomerCafeId]);
 
   // Watch single-session lock for branch/owner/staff accounts across devices (DB poll) and tabs (storage event)
   useEffect(() => {
@@ -1274,6 +1387,9 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
     setAuthUserProfile(null);
     setCustomerAuthProfile(null);
     setSelectedCustomerCafeId(null);
+    setSelectedCustomerBranchId(null);
+    clearCustomerNavHash();
+    restoredNavUserIdRef.current = null;
     setAuthError(null);
     setRouteRaw('landing');
     window.scrollTo({top: 0, behavior: 'smooth'});
@@ -1282,7 +1398,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       title: 'تم تسجيل الخروج بنجاح',
       tone: 'info',
     });
-  }, [authUserProfile?.id]);
+  }, [authUserProfile?.id, setSelectedCustomerBranchId, setSelectedCustomerCafeId]);
 
   const notify = useCallback(
     (title: string, detail?: string, tone: ToastMessage['tone'] = 'success') => {
@@ -1537,11 +1653,16 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           ])
         );
         const publicMerchantsById = new Map(publicCafes.map((c) => [c.id, c]));
-        const fetchedCustomerRewards =
+        const fetchedRewardsResult =
           cafeIdsToFetchRewards.length > 0
             ? await fetchRewardsForPublicCafesDb(cafeIdsToFetchRewards, publicMerchantsById)
-            : [];
+            : {rewards: [], authoritativeCafeIds: [], remoteSucceeded: false};
         if (cancelled) return;
+
+        const fetchedCustomerRewards = fetchedRewardsResult.rewards;
+        const authoritativeSet = new Set(
+          fetchedRewardsResult.authoritativeCafeIds.map((id) => id.trim().toLowerCase())
+        );
 
         setState((prev) => {
           let changed = false;
@@ -1597,36 +1718,44 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           }
 
           let nextRewards = prev.rewards;
-          if (fetchedCustomerRewards.length > 0) {
+          if (fetchedCustomerRewards.length > 0 || authoritativeSet.size > 0) {
             const merchantsById = new Map(nextMerchants.map((m) => [m.id, m]));
             const rewardsById = new Map<string, RewardItem>();
+            // Keep rewards for cafes without authoritative remote results; replace stale items for authoritative cafes
             prev.rewards.forEach((r) => {
+              const norm = normalizeRewardItem(r, r.merchantId, merchantsById);
+              if (!norm) return;
+              const bizKey = (norm.businessId || norm.merchantId || '').trim().toLowerCase();
+              if (!authoritativeSet.has(bizKey)) {
+                rewardsById.set(norm.id, norm);
+              }
+            });
+            fetchedCustomerRewards.forEach((r) => {
               const norm = normalizeRewardItem(r, r.merchantId, merchantsById);
               if (norm) rewardsById.set(norm.id, norm);
             });
-            let rewardsChanged = false;
-            fetchedCustomerRewards.forEach((r) => {
-              const norm = normalizeRewardItem(r, r.merchantId, merchantsById);
-              if (!norm) return;
-              const existing = rewardsById.get(norm.id);
-              if (
-                !existing ||
-                existing.title !== norm.title ||
-                existing.pointsCost !== norm.pointsCost ||
-                existing.isActive !== norm.isActive ||
-                existing.merchantId !== norm.merchantId ||
-                existing.branchId !== norm.branchId ||
-                existing.rewardMode !== norm.rewardMode ||
-                existing.stampsCost !== norm.stampsCost ||
-                existing.voucherLabel !== norm.voucherLabel ||
-                existing.imageUrl !== norm.imageUrl
-              ) {
-                rewardsById.set(norm.id, norm);
-                rewardsChanged = true;
-              }
-            });
-            if (rewardsChanged) {
-              nextRewards = Array.from(rewardsById.values());
+            const mergedList = Array.from(rewardsById.values());
+            if (
+              mergedList.length !== prev.rewards.length ||
+              mergedList.some((r, idx) => {
+                const old = prev.rewards[idx];
+                return (
+                  !old ||
+                  old.id !== r.id ||
+                  old.title !== r.title ||
+                  old.pointsCost !== r.pointsCost ||
+                  old.isActive !== r.isActive ||
+                  old.merchantId !== r.merchantId ||
+                  old.businessId !== r.businessId ||
+                  old.branchId !== r.branchId ||
+                  old.rewardMode !== r.rewardMode ||
+                  old.stampsCost !== r.stampsCost ||
+                  old.voucherLabel !== r.voucherLabel ||
+                  old.imageUrl !== r.imageUrl
+                );
+              })
+            ) {
+              nextRewards = mergedList;
               changed = true;
             }
           }
@@ -1646,8 +1775,174 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
     };
   }, [customerAuthProfile, supabaseConnection.status]);
 
+  // Restore account-scoped customer navigation state once the session profile is ready
+  useEffect(() => {
+    if (!customerAuthProfile || pendingQrCafeId || authUserProfile) return;
+    if (restoredNavUserIdRef.current === customerAuthProfile.id) return;
+    restoredNavUserIdRef.current = customerAuthProfile.id;
+
+    const saved = readInitialCustomerNav(customerAuthProfile.id);
+    if (!saved) return;
+
+    if (!userNavigatedRef.current) {
+      const targetRoute = customerTabToRoute(saved.activeCustomerTab);
+      if (targetRoute) {
+        setRouteRaw(targetRoute);
+      }
+      if (saved.activeBusinessId) {
+        setSelectedCustomerCafeId(saved.activeBusinessId);
+        setSelectedCustomerBranchId(saved.activeBranchId ?? null);
+      }
+      setRewardsSubView(saved.rewardsView ?? 'catalog');
+    }
+  }, [
+    authUserProfile,
+    customerAuthProfile,
+    pendingQrCafeId,
+    setSelectedCustomerBranchId,
+    setSelectedCustomerCafeId,
+  ]);
+
+  // Persist customer navigation (wallet, branch, active tab, rewards sub-tab) in localStorage & safe URL hash
+  useEffect(() => {
+    if (authLoading || pendingQrCafeId || authUserProfile) return;
+    const customerTab = routeToCustomerTab(route);
+    if (!customerTab) return;
+
+    saveCustomerNavState(
+      {
+        activeBusinessId: selectedCustomerCafeId,
+        activeBranchId: selectedCustomerBranchId,
+        activeCustomerTab: customerTab,
+        rewardsView: rewardsSubView,
+        updatedAt: Date.now(),
+      },
+      customerAuthProfile?.id
+    );
+  }, [
+    authLoading,
+    authUserProfile,
+    customerAuthProfile?.id,
+    pendingQrCafeId,
+    rewardsSubView,
+    route,
+    selectedCustomerBranchId,
+    selectedCustomerCafeId,
+  ]);
+
+  // Clear stale saved selectedCustomerCafeId once merchants load if it no longer exists, falling back to the main customer hub
+  useEffect(() => {
+    if (
+      !selectedCustomerCafeId ||
+      supabaseConnection.status !== 'connected' ||
+      customerMembershipsLoading ||
+      isSyncingSupabase
+    ) {
+      return;
+    }
+    const targetLower = selectedCustomerCafeId.trim().toLowerCase();
+    const exists = state.merchants.some((m) => m.id.trim().toLowerCase() === targetLower);
+    if (!exists && state.merchants.length > 0) {
+      setSelectedCustomerCafeId(null);
+      setSelectedCustomerBranchId(null);
+      if (routeToCustomerTab(route)) {
+        setRouteRaw('customer');
+      }
+    }
+  }, [
+    customerMembershipsLoading,
+    isSyncingSupabase,
+    route,
+    selectedCustomerCafeId,
+    setSelectedCustomerBranchId,
+    setSelectedCustomerCafeId,
+    state.merchants,
+    supabaseConnection.status,
+  ]);
+
+  const refreshRewards = useCallback(
+    async (
+      cafeId?: string,
+      options?: {forceRemote?: boolean; notifyOnSuccess?: boolean}
+    ) => {
+      const targetIds = cafeId
+        ? [cafeId.trim()].filter(Boolean)
+        : Array.from(new Set(merchantsRef.current.map((m) => m.id).filter(Boolean)));
+      if (targetIds.length === 0) return;
+
+      setRewardsRefreshing(true);
+      try {
+        const merchantsById = new Map(merchantsRef.current.map((m) => [m.id, m]));
+        const result = await fetchRewardsForPublicCafesDb(targetIds, merchantsById, {
+          forceRemote: options?.forceRemote !== false,
+        });
+        const authoritativeSet = new Set(
+          result.authoritativeCafeIds.map((id) => id.trim().toLowerCase())
+        );
+
+        setState((prev) => {
+          const nextMerchantsById = new Map(prev.merchants.map((m) => [m.id, m]));
+          const byId = new Map<string, RewardItem>();
+
+          // Preserve other cafes' rewards; replace stale cached entries for cafes that returned fresh remote rows
+          prev.rewards.forEach((r) => {
+            const norm = normalizeRewardItem(r, r.merchantId, nextMerchantsById);
+            if (!norm) return;
+            const bizKey = (norm.businessId || norm.merchantId || '').trim().toLowerCase();
+            if (!authoritativeSet.has(bizKey)) {
+              byId.set(norm.id, norm);
+            }
+          });
+
+          result.rewards.forEach((r) => {
+            const norm = normalizeRewardItem(r, r.merchantId, nextMerchantsById);
+            if (norm) byId.set(norm.id, norm);
+          });
+
+          return {
+            ...prev,
+            rewards: Array.from(byId.values()),
+          };
+        });
+
+        if (options?.notifyOnSuccess) {
+          const count = cafeId
+            ? result.rewards.filter((r) => rewardBelongsToCafe(r, cafeId) && r.isActive !== false)
+                .length
+            : result.rewards.filter((r) => r.isActive !== false).length;
+          notify(
+            result.remoteSucceeded ? 'تم تحديث المكافآت' : 'تم التحقق من المكافآت',
+            count > 0 ? `${count} مكافأة مفعّلة متزامنة الآن.` : 'لا توجد مكافآت مفعّلة حالياً.',
+            'info'
+          );
+        }
+      } catch (err) {
+        console.error('[WAFR Rewards] Refresh failed:', err);
+        if (options?.notifyOnSuccess) {
+          notify('تعذر تحديث المكافآت حالياً', 'يرجى التحقق من الاتصال والمحاولة مرة أخرى.', 'warning');
+        }
+      } finally {
+        setRewardsRefreshing(false);
+      }
+    },
+    [notify]
+  );
+
+  // Silently re-fetch rewards when mobile browser returns to foreground
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (route === 'rewards' || route === 'customer') {
+        void refreshRewards(selectedCustomerCafeId || undefined, {forceRemote: true});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [refreshRewards, route, selectedCustomerCafeId]);
+
   const finalizeQrJoin = useCallback(
-    async (targetMerchant: Merchant) => {
+    async (targetMerchant: Merchant, scannedBranchId?: string | null) => {
       setIsJoiningFromQr(true);
       setRouteRaw('customer');
       try {
@@ -1655,6 +1950,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         const ensured = await ensureCustomerRecordForCafe(targetMerchant.id);
 
         setSelectedCustomerCafeId(targetMerchant.id);
+        setSelectedCustomerBranchId(scannedBranchId || null);
         clearQrCafeIdFromUrl();
         setPendingQrCafeId(null);
         setPendingQrBranchId(null);
@@ -1682,7 +1978,12 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         setIsJoiningFromQr(false);
       }
     },
-    [ensureCustomerRecordForCafe, getCustomerRecordForCafe]
+    [
+      ensureCustomerRecordForCafe,
+      getCustomerRecordForCafe,
+      setSelectedCustomerBranchId,
+      setSelectedCustomerCafeId,
+    ]
   );
 
   // Rule 4: Log customer confirmation click on cross-branch/GPS QR warning and continue
@@ -1710,8 +2011,8 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
     void insertQrAlertDb(alert);
 
     setPendingQrConfirm(null);
-    await finalizeQrJoin(pending.merchant);
-  }, [customerAuthProfile, finalizeQrJoin, pendingQrConfirm]);
+    await finalizeQrJoin(pending.merchant, pendingQrBranchId || pending.scannedBranchParam || null);
+  }, [customerAuthProfile, finalizeQrJoin, pendingQrBranchId, pendingQrConfirm]);
 
   const cancelPendingQrMismatch = useCallback(() => {
     setPendingQrConfirm(null);
@@ -1808,7 +2109,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       }
 
       if (!cancelled) {
-        await finalizeQrJoin(targetMerchant);
+        await finalizeQrJoin(targetMerchant, pendingQrBranchId || null);
       }
     };
 
@@ -4647,6 +4948,10 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         clearCustomerAuthError,
         selectedCustomerCafeId,
         setSelectedCustomerCafeId,
+        selectedCustomerBranchId,
+        setSelectedCustomerBranchId,
+        rewardsSubView,
+        setRewardsSubView,
         pendingQrCafeId,
         pendingQrBranchName,
         pendingQrConfirm,
@@ -4679,6 +4984,8 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         supabaseConnection,
         cafesEmpty,
         isSyncingSupabase,
+        rewardsRefreshing,
+        refreshRewards,
         refreshFromSupabase,
         createDemoCafeInSupabase,
         toast,

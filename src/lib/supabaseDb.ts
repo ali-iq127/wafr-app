@@ -1637,16 +1637,20 @@ function normalizeBooleanDefaultTrue(raw: unknown): boolean {
   return true;
 }
 
+function normalizeEntityId(raw: unknown): string {
+  return String(raw ?? '').trim().toLowerCase();
+}
+
 export function getRewardBusinessId(
   raw: Partial<RewardItem> | Record<string, unknown> | null | undefined
 ): string {
   if (!raw || typeof raw !== 'object') return '';
   const record = raw as Record<string, unknown>;
   const candidate =
-    record.merchantId ??
     record.businessId ??
-    record.cafe_id ??
     record.business_id ??
+    record.merchantId ??
+    record.cafe_id ??
     record.merchant_id ??
     '';
   return String(candidate || '').trim();
@@ -1654,11 +1658,21 @@ export function getRewardBusinessId(
 
 export function rewardBelongsToCafe(
   reward: RewardItem | null | undefined,
-  cafeId?: string | null
+  cafeId?: string | null,
+  merchantNameFallback?: string | null
 ): boolean {
-  const targetId = String(cafeId || '').trim();
+  const targetId = normalizeEntityId(cafeId);
   if (!reward || !targetId) return false;
-  return getRewardBusinessId(reward) === targetId;
+
+  const rewardBizId = normalizeEntityId(getRewardBusinessId(reward));
+  if (rewardBizId) {
+    return rewardBizId === targetId;
+  }
+
+  // Safe fallback ONLY when a legacy/cached reward has an empty businessId/merchantId/cafe_id
+  const targetName = String(merchantNameFallback || '').trim().toLowerCase();
+  const rewardName = String(reward.merchantName || '').trim().toLowerCase();
+  return Boolean(targetName && rewardName && rewardName === targetName);
 }
 
 function normalizeRewardMode(raw?: string | null): RewardMode {
@@ -1816,21 +1830,56 @@ export function removeRewardsLocalCache(cafeId: string): void {
   }
 }
 
+export interface FetchRewardsResult {
+  rewards: RewardItem[];
+  authoritativeCafeIds: string[];
+  remoteSucceeded: boolean;
+}
+
 export async function fetchRewardsForPublicCafesDb(
   cafeIds: string[],
-  merchantsById?: Map<string, Merchant>
-): Promise<RewardItem[]> {
-  const uniqueIds = Array.from(new Set(cafeIds.map((id) => String(id || '').trim()).filter(Boolean)));
-  if (uniqueIds.length === 0) return [];
+  merchantsById?: Map<string, Merchant>,
+  options?: {forceRemote?: boolean}
+): Promise<FetchRewardsResult> {
+  const uniqueIds = Array.from(
+    new Set(cafeIds.map((id) => String(id || '').trim()).filter(Boolean))
+  );
+  if (uniqueIds.length === 0) {
+    return {rewards: [], authoritativeCafeIds: [], remoteSucceeded: false};
+  }
+
+  // Explicit refresh clears negative cached flags so transient mobile network errors don't stick
+  if (options?.forceRemote) {
+    if (rewardsTableAvailable === false) {
+      rewardsTableAvailable = null;
+    }
+    missingCafeColumns.delete('rewards_catalog');
+  }
 
   const validUuids = uniqueIds.filter(isValidUuid);
+  const validUuidSet = new Set(validUuids.map((id) => id.toLowerCase()));
   const byId = new Map<string, RewardItem>();
+  const remoteRewardsByCafe = new Map<string, RewardItem[]>();
+  const authoritativeCafeSet = new Set<string>();
+  let tableReadSucceeded = false;
+  let jsonReadSucceeded = false;
+
+  const pushRemoteReward = (item: RewardItem) => {
+    byId.set(item.id, item);
+    const key = normalizeEntityId(item.businessId || item.merchantId);
+    if (!key) return;
+    const list = remoteRewardsByCafe.get(key) || [];
+    if (!list.some((existing) => existing.id === item.id)) {
+      list.push(item);
+      remoteRewardsByCafe.set(key, list);
+    }
+  };
 
   if (validUuids.length > 0) {
     const [tableRes, jsonRes] = await Promise.all([
       rewardsTableAvailable === false
         ? Promise.resolve({data: null, error: null})
-        : supabase.from('rewards').select('*').in('cafe_id', validUuids),
+        : supabase.from('rewards').select('*'),
       missingCafeColumns.has('rewards_catalog')
         ? Promise.resolve({data: null, error: null})
         : supabase.from('cafes').select('id, rewards_catalog').in('id', validUuids),
@@ -1838,13 +1887,19 @@ export async function fetchRewardsForPublicCafesDb(
 
     if (rewardsTableAvailable !== false && !tableRes.error && Array.isArray(tableRes.data)) {
       rewardsTableAvailable = true;
+      tableReadSucceeded = true;
       (tableRes.data as DbRewardRow[]).forEach((row) => {
         const normalized = normalizeRewardItem(
           row,
-          String(row.cafe_id || row.business_id || ''),
+          String(row.business_id || row.businessId || row.cafe_id || ''),
           merchantsById
         );
-        if (normalized) byId.set(normalized.id, normalized);
+        if (!normalized) return;
+        const bizKey = normalizeEntityId(normalized.businessId || normalized.merchantId);
+        // Only collect rows belonging to the requested businesses (handles cafe_id OR business_id)
+        if (!validUuidSet.has(bizKey)) return;
+        pushRemoteReward(normalized);
+        authoritativeCafeSet.add(bizKey);
       });
     } else if (tableRes.error) {
       if (isMissingTableError(tableRes.error)) {
@@ -1858,29 +1913,52 @@ export async function fetchRewardsForPublicCafesDb(
       const missingCol = extractMissingSchemaColumn(jsonRes.error);
       if (missingCol === 'rewards_catalog') {
         missingCafeColumns.add('rewards_catalog');
+      } else {
+        console.error('[WAFR DB] Customer cafes.rewards_catalog read failed:', jsonRes.error);
       }
     } else if (Array.isArray(jsonRes.data)) {
+      jsonReadSucceeded = true;
       (jsonRes.data as Array<{id: string; rewards_catalog?: unknown}>).forEach((row) => {
-        const parsed = parseRewardsJson(row.rewards_catalog, String(row.id), merchantsById);
-        parsed.forEach((item) => {
-          if (!byId.has(item.id)) {
-            byId.set(item.id, item);
-          }
-        });
+        const cafeId = String(row.id || '').trim();
+        const bizKey = normalizeEntityId(cafeId);
+        const parsed = parseRewardsJson(row.rewards_catalog, cafeId, merchantsById);
+        if (parsed.length > 0) {
+          authoritativeCafeSet.add(bizKey);
+          parsed.forEach((item) => {
+            if (!byId.has(item.id)) {
+              pushRemoteReward(item);
+            }
+          });
+        }
       });
     }
   }
 
-  // Merge normalized local cache strictly per cafeId so freshly saved items never disappear
+  // Persist fresh remote data back to local cache so mobile browsers replace stale entries
+  remoteRewardsByCafe.forEach((items, bizKey) => {
+    const matchedCafeId = uniqueIds.find((id) => normalizeEntityId(id) === bizKey) || bizKey;
+    saveRewardsLocalCache(matchedCafeId, items);
+  });
+
+  // Only fall back to local cache for cafes that had NO authoritative remote data
   uniqueIds.forEach((cafeId) => {
-    readRewardsLocalCache(cafeId, merchantsById).forEach((item) => {
+    const bizKey = normalizeEntityId(cafeId);
+    if (authoritativeCafeSet.has(bizKey)) {
+      return;
+    }
+    const cached = readRewardsLocalCache(cafeId, merchantsById);
+    cached.forEach((item) => {
       if (!byId.has(item.id)) {
         byId.set(item.id, item);
       }
     });
   });
 
-  return Array.from(byId.values());
+  return {
+    rewards: Array.from(byId.values()),
+    authoritativeCafeIds: Array.from(authoritativeCafeSet),
+    remoteSucceeded: tableReadSucceeded || jsonReadSucceeded,
+  };
 }
 
 async function syncRewardsJsonToCafeDb(

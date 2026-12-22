@@ -1,5 +1,5 @@
 import {useEffect, useState} from 'react';
-import {ArrowRight, Check, Copy, QrCode, Store, Sun, X} from 'lucide-react';
+import {ArrowRight, Check, Copy, QrCode, RefreshCw, Store, Sun, X} from 'lucide-react';
 import {useWafr} from '../context/WafrContext';
 import {QrMatrix} from '../components/QrMatrix';
 import {SafeImage} from '../components/SafeImage';
@@ -18,17 +18,32 @@ export function RewardsQrPage() {
     getCustomerVouchersForCafe,
     merchants,
     rewards,
+    rewardsRefreshing,
+    refreshRewards,
+    rewardsSubView: view,
+    setRewardsSubView: setView,
     redeemReward,
     setRoute,
     notify,
   } = useWafr();
 
-  const [view, setView] = useState<'catalog' | 'myqr' | 'vouchers'>('catalog');
   const [category, setCategory] = useState<RewardCategory>('الكل');
   const [activePass, setActivePass] = useState<ActiveVoucher | null>(null);
   const [boostBrightness, setBoostBrightness] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [countdown, setCountdown] = useState(180);
+
+  const normalizedSelectedId = selectedCustomerCafeId?.trim().toLowerCase() || '';
+  const selectedCafe = normalizedSelectedId
+    ? merchants.find((m) => m.id.trim().toLowerCase() === normalizedSelectedId) ?? null
+    : null;
+  const selectedCafeId = selectedCafe?.id ?? null;
+
+  useEffect(() => {
+    if (!selectedCafeId) return;
+    setCategory('الكل');
+    void refreshRewards(selectedCafeId, {forceRemote: true});
+  }, [refreshRewards, selectedCafeId]);
 
   useEffect(() => {
     if (view !== 'myqr' && !activePass) return;
@@ -42,23 +57,34 @@ export function RewardsQrPage() {
     return <CustomerAuthView />;
   }
 
-  const selectedCafe = selectedCustomerCafeId
-    ? merchants.find((m) => m.id === selectedCustomerCafeId) ?? null
-    : null;
-
   if (!selectedCafe) {
+    const activeMerchants = merchants.filter((m) => m.status === 'نشط');
     return (
-      <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-4 max-w-lg mx-auto my-6">
+      <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-10 text-center space-y-5 max-w-lg mx-auto my-6">
         <span className="w-14 h-14 rounded-2xl bg-[#EEF4FF] text-[#1D63ED] flex items-center justify-center mx-auto">
           <Store className="w-7 h-7" />
         </span>
         <div className="space-y-1.5">
           <h2 className="text-lg font-bold text-[#071022]">اختر نشاطاً تجارياً أولاً</h2>
           <p className="text-xs text-slate-500 leading-relaxed">
-            للحفاظ على استقلالية نقاطك وقسائمك، يرجى اختيار النشاط التجاري من قائمة «بطاقاتي
-            والأنشطة التجارية» لعرض مكافآته ورمز QR الخاص به فقط.
+            اختر النشاط التجاري لعرض مكافآته ورمز QR الخاص به مباشرةً.
           </p>
         </div>
+        {activeMerchants.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-right">
+            {activeMerchants.slice(0, 6).map((merchant) => (
+              <button
+                key={merchant.id}
+                type="button"
+                onClick={() => setSelectedCustomerCafeId(merchant.id)}
+                className="flex items-center justify-between gap-2 px-3.5 py-3 rounded-xl bg-[#F4F7FB] hover:bg-[#EEF4FF] border border-slate-200 hover:border-[#1D63ED]/40 text-xs font-bold text-[#071022] transition-colors cursor-pointer"
+              >
+                <span className="truncate">{merchant.name}</span>
+                <span className="text-[#1D63ED] shrink-0">عرض</span>
+              </button>
+            ))}
+          </div>
+        )}
         <button
           type="button"
           onClick={() => setRoute('customer')}
@@ -78,7 +104,7 @@ export function RewardsQrPage() {
     `WFR-${(selectedCafe.shortCode || 'USR').slice(0, 3)}-${(customerAuthProfile.phone || customerAuthProfile.id).slice(-4).toUpperCase()}`;
   const cafeVouchers = getCustomerVouchersForCafe(selectedCafe.id);
   const cafeRewards = rewards.filter(
-    (r) => rewardBelongsToCafe(r, selectedCafe.id) && r.isActive !== false
+    (r) => rewardBelongsToCafe(r, selectedCafe.id, selectedCafe.name) && r.isActive !== false
   );
 
   const formattedTimer = `${String(Math.floor(countdown / 60)).padStart(2, '0')}:${String(
@@ -134,29 +160,43 @@ export function RewardsQrPage() {
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-white border border-slate-200 w-fit">
-          {[
-            {id: 'catalog' as const, label: 'كتالوج المكافآت'},
-            {id: 'myqr' as const, label: 'بطاقة QR'},
-            {id: 'vouchers' as const, label: 'قسائمي'},
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setView(tab.id)}
-              className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                view === tab.id ? 'bg-[#071022] text-white' : 'text-slate-600 hover:text-[#071022]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full sm:w-auto">
+          <button
+            type="button"
+            disabled={rewardsRefreshing}
+            onClick={() =>
+              void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
+            }
+            className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-white hover:bg-[#EEF4FF] border border-slate-200 hover:border-[#1D63ED]/40 text-[#071022] hover:text-[#1D63ED] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
+            <span>{rewardsRefreshing ? 'جارٍ التحديث...' : 'تحديث المكافآت'}</span>
+          </button>
+
+          <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-white border border-slate-200 w-full sm:w-fit">
+            {[
+              {id: 'catalog' as const, label: 'المكافآت'},
+              {id: 'myqr' as const, label: 'بطاقة QR'},
+              {id: 'vouchers' as const, label: 'قسائمي'},
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setView(tab.id)}
+                className={`px-2.5 sm:px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap text-center ${
+                  view === tab.id ? 'bg-[#071022] text-white' : 'text-slate-600 hover:text-[#071022]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
       {/* Rewards Catalog */}
       {view === 'catalog' && (
-        <div className="space-y-5">
+        <div className="block w-full space-y-5">
           <div className="flex flex-wrap items-center gap-1.5">
             {CATEGORIES.map((cat) => (
               <button
@@ -175,8 +215,23 @@ export function RewardsQrPage() {
           </div>
 
           {filteredRewards.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-sm text-slate-500">
-              لا توجد مكافآت مفعّلة حالياً في هذا التصنيف لدى {selectedCafe.name}.
+            <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center space-y-3">
+              <p className="text-sm text-slate-600">
+                {rewardsRefreshing
+                  ? `جارٍ تحميل مكافآت ${selectedCafe.name}...`
+                  : `لا توجد مكافآت مفعّلة حالياً في هذا التصنيف لدى ${selectedCafe.name}.`}
+              </p>
+              <button
+                type="button"
+                disabled={rewardsRefreshing}
+                onClick={() =>
+                  void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
+                }
+                className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#EEF4FF] hover:bg-[#DCE8FF] text-[#1D63ED] text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
+                <span>إعادة التحديث الآن</span>
+              </button>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">

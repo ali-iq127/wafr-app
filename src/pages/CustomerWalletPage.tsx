@@ -17,6 +17,7 @@ import {
   LogOut,
   Plus,
   QrCode,
+  RefreshCw,
   ShieldCheck,
   Store,
   Ticket,
@@ -58,6 +59,8 @@ export function CustomerWalletPage() {
     merchants,
     stampCards,
     rewards,
+    rewardsRefreshing,
+    refreshRewards,
     claimCodes,
     addStampToCard,
     redeemClaimCode,
@@ -86,11 +89,13 @@ export function CustomerWalletPage() {
   } | null>(null);
 
   const activeMerchants = merchants.filter((m) => m.status === 'نشط');
-  const selectedCafe = selectedCustomerCafeId
-    ? activeMerchants.find((m) => m.id === selectedCustomerCafeId) ??
-      merchants.find((m) => m.id === selectedCustomerCafeId) ??
+  const normalizedSelectedId = selectedCustomerCafeId?.trim().toLowerCase() || '';
+  const selectedCafe = normalizedSelectedId
+    ? activeMerchants.find((m) => m.id.trim().toLowerCase() === normalizedSelectedId) ??
+      merchants.find((m) => m.id.trim().toLowerCase() === normalizedSelectedId) ??
       null
     : null;
+  const selectedCafeId = selectedCafe?.id ?? null;
 
   const cafeCustomer = selectedCafe ? getCustomerRecordForCafe(selectedCafe.id) : null;
   const cafePoints = cafeCustomer?.points ?? 0;
@@ -106,7 +111,10 @@ export function CustomerWalletPage() {
     setShowCardQr(false);
     setClaimInput('');
     setClaimFeedback(null);
-  }, [selectedCustomerCafeId]);
+    if (selectedCafeId) {
+      void refreshRewards(selectedCafeId, {forceRemote: true});
+    }
+  }, [refreshRewards, selectedCafeId]);
 
   useEffect(() => {
     setBirthDayDraft(cafeCustomer?.birthDay || 1);
@@ -169,7 +177,7 @@ export function CustomerWalletPage() {
   const customerTransactions = getCustomerTransactionsForCafe(selectedCafe.id).slice(0, 8);
   const cafeStampCards = stampCards.filter((card) => card.merchantId === selectedCafe.id);
   const cafeActiveRewards = rewards.filter(
-    (r) => rewardBelongsToCafe(r, selectedCafe.id) && r.isActive !== false
+    (r) => rewardBelongsToCafe(r, selectedCafe.id, selectedCafe.name) && r.isActive !== false
   );
   const cafePointRewards = cafeActiveRewards.filter((r) => (r.rewardMode || 'points') === 'points');
   const cafeVoucherRewards = cafeActiveRewards.filter((r) => r.rewardMode === 'voucher');
@@ -230,16 +238,14 @@ export function CustomerWalletPage() {
   };
 
   const pointsValueIqd = calculatePointsValueIqd(cafePoints);
-  const voucherProgressPoints = cafePoints % VOUCHER_TARGET_POINTS;
-  const readyVoucherCountFromPoints = Math.floor(cafePoints / VOUCHER_TARGET_POINTS);
-  const pointsRemainingForNextVoucher =
-    voucherProgressPoints === 0 && cafePoints >= VOUCHER_TARGET_POINTS
-      ? 0
-      : VOUCHER_TARGET_POINTS - voucherProgressPoints;
-  const voucherProgressPct =
-    pointsRemainingForNextVoucher === 0
-      ? 100
-      : Math.min(100, Math.round((voucherProgressPoints / VOUCHER_TARGET_POINTS) * 100));
+  const rewardTargetPoints = VOUCHER_TARGET_POINTS;
+  const pointsRemainingForNextVoucher = Math.max(0, rewardTargetPoints - cafePoints);
+  const readyVoucherCountFromPoints = Math.floor(cafePoints / rewardTargetPoints);
+  const isVoucherGoalReady = cafePoints >= rewardTargetPoints;
+  const voucherProgressPct = Math.min(
+    100,
+    Math.max(0, Math.round((cafePoints / rewardTargetPoints) * 100))
+  );
   const spendRemainingForVoucher = calculateSpendForPointsIqd(
     pointsRemainingForNextVoucher,
     selectedCafe.rewardRatePercent ?? 10
@@ -473,34 +479,41 @@ export function CustomerWalletPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-blue-100 font-medium tabular-nums truncate">
                     الهدف القادم: <strong className="text-white">{selectedCafe.rewardTitle}</strong>{' '}
-                    عند {VOUCHER_TARGET_POINTS} نقطة
+                    عند {rewardTargetPoints.toLocaleString('en-US')} نقطة
                   </span>
-                  <span className="tabular-nums font-medium shrink-0">
-                    {pointsRemainingForNextVoucher === 0
-                      ? `${VOUCHER_TARGET_POINTS}/${VOUCHER_TARGET_POINTS}`
-                      : `${voucherProgressPoints} / ${VOUCHER_TARGET_POINTS}`}
+                  <span className="tabular-nums font-semibold shrink-0 text-white" dir="ltr">
+                    {cafePoints.toLocaleString('en-US')} /{' '}
+                    {rewardTargetPoints.toLocaleString('en-US')}
                   </span>
                 </div>
                 <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
                   <div
-                    className="h-full rounded-full bg-[#60A5FA] transition-transform duration-300"
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      isVoucherGoalReady ? 'bg-emerald-400' : 'bg-[#60A5FA]'
+                    }`}
                     style={{width: `${voucherProgressPct}%`}}
                   />
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  {pointsRemainingForNextVoucher > 0 ? (
-                    <p className="text-[11px] text-blue-100/80 tabular-nums">
-                      متبقٍ {pointsRemainingForNextVoucher} نقطة (طلبات بقيمة{' '}
-                      {spendRemainingForVoucher.toLocaleString('en-US')} د.ع في {selectedCafe.name})
-                    </p>
+                  {isVoucherGoalReady ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 text-[11px] font-bold">
+                        جاهزة للاستبدال
+                      </span>
+                      <p className="text-[11px] text-emerald-100/95 tabular-nums">
+                        المتبقي 0 نقطة · يمكنك إصدار {readyVoucherCountFromPoints} قسيمة داخل{' '}
+                        {selectedCafe.name}
+                      </p>
+                    </div>
                   ) : (
-                    <p className="text-[11px] text-emerald-200 tabular-nums">
-                      رصيدك جاهز لاستبدال {readyVoucherCountFromPoints} قسيمة داخل{' '}
-                      {selectedCafe.name}
+                    <p className="text-[11px] text-blue-100/80 tabular-nums">
+                      متبقٍ {pointsRemainingForNextVoucher.toLocaleString('en-US')} نقطة (طلبات
+                      بقيمة {spendRemainingForVoucher.toLocaleString('en-US')} د.ع في{' '}
+                      {selectedCafe.name})
                     </p>
                   )}
 
-                  {readyVoucherCountFromPoints > 0 && (
+                  {isVoucherGoalReady && (
                     <button
                       type="button"
                       onClick={() => {
@@ -511,7 +524,7 @@ export function CustomerWalletPage() {
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-[#071022] hover:bg-blue-50 text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <Gift className="w-3.5 h-3.5 text-[#1D63ED]" />
-                      <span>إصدار قسيمة ({VOUCHER_TARGET_POINTS} نقطة)</span>
+                      <span>إصدار قسيمة ({rewardTargetPoints.toLocaleString('en-US')} نقطة)</span>
                     </button>
                   )}
                 </div>
@@ -623,8 +636,21 @@ export function CustomerWalletPage() {
           <div className="bg-white rounded-2xl border border-slate-200 p-5">
             <p className="text-xs font-medium text-slate-500 mb-3">تنقّل سريع</p>
             <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const section = document.getElementById('business-rewards-section');
+                  section?.scrollIntoView({behavior: 'smooth', block: 'start'});
+                }}
+                className="flex items-center gap-2.5 px-3.5 py-3 rounded-xl bg-[#EEF4FF] hover:bg-[#DCE8FF] text-xs font-bold text-[#1D63ED] transition-colors cursor-pointer min-h-[44px]"
+              >
+                <Gift className="w-4 h-4 shrink-0" strokeWidth={2} />
+                <span className="truncate tabular-nums">
+                  مكافآت النشاط ({cafeActiveRewards.length})
+                </span>
+              </button>
               {[
-                {label: 'المكافآت و QR', icon: Gift, target: 'rewards' as const},
+                {label: 'المكافآت و QR', icon: QrCode, target: 'rewards' as const},
                 {label: 'بطاقات الأختام', icon: Award, target: 'stamps' as const},
                 {label: 'سجل العمليات', icon: Clock, target: 'transactions' as const},
               ].map((item) => {
@@ -644,10 +670,10 @@ export function CustomerWalletPage() {
               <button
                 type="button"
                 onClick={() => setSelectedCustomerCafeId(null)}
-                className="flex items-center gap-2.5 px-3.5 py-3 rounded-xl bg-[#EEF4FF] hover:bg-[#DCE8FF] text-xs font-semibold text-[#1D63ED] transition-colors cursor-pointer min-h-[44px]"
+                className="col-span-2 flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-[#F4F7FB] hover:bg-[#E8EFFA] text-xs font-semibold text-[#071022] transition-colors cursor-pointer min-h-[42px]"
               >
-                <Store className="w-4 h-4 shrink-0" strokeWidth={1.8} />
-                <span className="truncate">كل الأنشطة</span>
+                <Store className="w-4 h-4 shrink-0 text-[#1D63ED]" strokeWidth={1.8} />
+                <span className="truncate">كل الأنشطة التجارية</span>
               </button>
             </div>
           </div>
@@ -799,9 +825,12 @@ export function CustomerWalletPage() {
         </section>
       )}
 
-      {/* Per-Business Custom Rewards Catalog (Strictly isolated) */}
-      <section className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      {/* Per-Business Custom Rewards Catalog (Strictly isolated, visible on all viewports) */}
+      <section
+        id="business-rewards-section"
+        className="block w-full bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-6 scroll-mt-20"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h3 className="text-lg font-bold text-[#071022]">مكافآت {selectedCafe.name}</h3>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
@@ -810,23 +839,49 @@ export function CustomerWalletPage() {
               · لا يمكن استخدام نقاط نشاط آخر هنا
             </p>
           </div>
-          {cafeActiveRewards.length > 0 && (
-            <span className="inline-flex items-center self-start sm:self-center px-3 py-1 rounded-lg bg-[#EEF4FF] text-[#1D63ED] text-xs font-bold tabular-nums">
-              {cafeActiveRewards.length} مكافأة مفعّلة
-            </span>
-          )}
+          <div className="flex items-center gap-2 flex-wrap">
+            {cafeActiveRewards.length > 0 && (
+              <span className="inline-flex items-center px-3 py-1.5 rounded-lg bg-[#EEF4FF] text-[#1D63ED] text-xs font-bold tabular-nums">
+                {cafeActiveRewards.length} مكافأة مفعّلة
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={rewardsRefreshing}
+              onClick={() =>
+                void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
+              }
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#EEF4FF] hover:border-[#1D63ED]/40 text-[#071022] hover:text-[#1D63ED] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
+              <span>{rewardsRefreshing ? 'جارٍ التحديث...' : 'تحديث المكافآت'}</span>
+            </button>
+          </div>
         </div>
 
         {cafeActiveRewards.length === 0 ? (
-          <div className="rounded-xl bg-[#F8FAFC] border border-dashed border-slate-200 p-8 text-center">
-            <Gift className="w-7 h-7 text-slate-300 mx-auto mb-2" />
+          <div className="rounded-xl bg-[#F8FAFC] border border-dashed border-slate-200 p-8 text-center space-y-2.5">
+            <Gift className="w-7 h-7 text-slate-300 mx-auto" />
             <p className="text-sm font-semibold text-[#071022]">
-              لا توجد مكافآت إضافية مفعّلة حالياً في {selectedCafe.name}
+              {rewardsRefreshing
+                ? `جارٍ تحميل مكافآت ${selectedCafe.name}...`
+                : `لا توجد مكافآت إضافية مفعّلة حالياً في ${selectedCafe.name}`}
             </p>
-            <p className="text-xs text-slate-500 mt-1">
+            <p className="text-xs text-slate-500">
               يمكنك جمع النقاط للوصول إلى قسيمة المكافأة الأساسية: {selectedCafe.rewardTitle} عند{' '}
               {VOUCHER_TARGET_POINTS} نقطة.
             </p>
+            <button
+              type="button"
+              disabled={rewardsRefreshing}
+              onClick={() =>
+                void refreshRewards(selectedCafe.id, {forceRemote: true, notifyOnSuccess: true})
+              }
+              className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#EEF4FF] hover:bg-[#DCE8FF] text-[#1D63ED] text-xs font-semibold cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
+              <span>تحديث المكافآت الآن</span>
+            </button>
           </div>
         ) : (
           <>
