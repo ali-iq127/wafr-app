@@ -1,0 +1,6 @@
+{
+  "name": "WAFR | وفر",
+  "description": "منصة الولاء والمكافآت الرقمية المتكاملة للعملاء والتجار والموظفين والإدارة",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

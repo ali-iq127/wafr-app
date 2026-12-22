@@ -1,0 +1,171 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans Arabic", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-navy-950: #040914;
+  --color-navy-900: #071022;
+  --color-navy-800: #0D1B38;
+  --color-navy-700: #142852;
+  --color-brand-600: #1D63ED;
+  --color-brand-500: #2E73F7;
+  --color-brand-400: #5B92FA;
+  --color-canvas: #F4F7FB;
+}
+
+@layer base {
+  html {
+    direction: rtl;
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    overflow-x: hidden;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    &:focus-visible {
+      outline: 2px solid #1D63ED;
+      outline-offset: 2px;
+    }
+  }
+}
+
+/* Smooth compositor-only transition utilities */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes slideDownBanner {
+  from {
+    opacity: 0;
+    transform: translateY(-20px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-page-enter {
+  animation: fadeSlideUp 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-modal-enter {
+  animation: modalIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-push-banner {
+  animation: slideDownBanner 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Respect reduced motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  .animate-page-enter,
+  .animate-modal-enter,
+  .animate-push-banner {
+    animation: none;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(13, 27, 56, 0.18);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(13, 27, 56, 0.32);
+}
+
+/* Safe area padding helper for mobile bottom nav */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.balance-text {
+  text-wrap: balance;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #print-claim-sheet,
+  #print-claim-sheet *,
+  #print-branch-qr-sheet,
+  #print-branch-qr-sheet * {
+    visibility: visible;
+  }
+  #print-claim-sheet {
+    position: fixed;
+    inset: 0;
+    background: #FFFFFF;
+    padding: 16px;
+    z-index: 9999;
+    overflow: visible;
+  }
+  #print-branch-qr-sheet {
+    position: fixed;
+    inset: 0;
+    display: block !important;
+    background: #FFFFFF;
+    z-index: 9999;
+    overflow: visible;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  #print-branch-qr-sheet .print-qr-page {
+    min-height: 270mm;
+    page-break-after: always;
+    break-after: page;
+  }
+  #print-branch-qr-sheet .print-qr-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

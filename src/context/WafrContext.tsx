@@ -1,0 +1,4601 @@
+import React, {createContext, useContext, useEffect, useRef, useState, useCallback} from 'react';
+import {
+  ActiveVoucher,
+  AppRoute,
+  AuthUserProfile,
+  BirthdaySettings,
+  ClaimCode,
+  ClaimCodeRewardType,
+  CustomerAuthProfile,
+  CustomerProfile,
+  LoyaltyTransaction,
+  Merchant,
+  MerchantBranchRecord,
+  MerchantCampaign,
+  MerchantRules,
+  MerchantStatus,
+  QrMismatchAlert,
+  RewardItem,
+  RewardMode,
+  StampCard,
+  SubscriptionPlanId,
+} from '../types/wafr';
+import {
+  ASSETS,
+  DEFAULT_BIRTHDAY_SETTINGS,
+  INITIAL_CAMPAIGNS,
+  INITIAL_CLAIM_CODES,
+  INITIAL_CUSTOMERS,
+  INITIAL_MERCHANTS,
+  INITIAL_MERCHANT_RULES,
+  INITIAL_REWARDS,
+  INITIAL_STAMP_CARDS,
+  INITIAL_TRANSACTIONS,
+  INITIAL_VOUCHERS,
+  POINT_VALUE_IQD,
+  VOUCHER_TARGET_POINTS,
+  VOUCHER_VALUE_IQD,
+  calculateMonthlySubscriptionPrice,
+  calculatePointsFromBill,
+  formatBirthdayMessage,
+  formatMonthlyBillingLabel,
+  getPlanById,
+  getPresetImageForRewardTitle,
+  getTodayMonthDay,
+  isCustomerBirthdayToday,
+} from '../data/demoData';
+import {SupabaseConnectionState, supabase} from '../lib/supabase';
+import {
+  CafeGpsSettings,
+  OWNER_READONLY_MESSAGE,
+  SESSION_REPLACED_MESSAGE,
+  bindUserDeviceDb,
+  buildBranchRecordsForCafe,
+  clearActiveSessionTokenLocal,
+  deleteCafeWithRelationsDb,
+  deleteRewardFromSupabaseDb,
+  extractPhoneFromAliasEmail,
+  fetchAllBranchesMapDb,
+  fetchAllFromSupabase,
+  fetchCustomersByUserDb,
+  fetchPublicCafesDb,
+  fetchQrAlertsDb,
+  fetchUserBranchBindingDb,
+  fetchUserProfileDb,
+  fetchUserSessionTokenDb,
+  findCustomerForCafeByUserDb,
+  formatBirthDateIso,
+  generateSessionToken,
+  getActiveSessionTokenLocal,
+  getOrCreateDeviceId,
+  getSessionTokenStorageKey,
+  insertCafeRow,
+  insertClaimCodesDb,
+  insertQrAlertDb,
+  mapAuthErrorMessage,
+  mapCustomerAuthErrorMessage,
+  insertCustomerDb,
+  insertTransactionDb,
+  insertVoucherDb,
+  isCustomerPhoneAliasEmail,
+  isValidIraqPhone,
+  isValidUuid,
+  mapDbCafeToMerchant,
+  mapDbCustomerToProfile,
+  normalizeIraqPhoneLocal,
+  normalizeIraqiGovernorate,
+  normalizePasswordDigits,
+  phonesMatchIraq,
+  readCafeBranchesLocal,
+  readQrAlertsLocal,
+  redeemVoucherDb,
+  removeCafeBranchesLocal,
+  resolveValidCafeUuid,
+  resolveValidCustomerUuid,
+  saveCafeBranchesLocal,
+  saveRewardToSupabaseDb,
+  setActiveSessionTokenLocal,
+  syncCafeBranchesDb,
+  toCustomerAuthEmail,
+  updateCafeDetailsDb,
+  updateCafeGpsSettingsDb,
+  updateCafeMerchantFieldsDb,
+  updateCafeRewardPercentageDb,
+  updateCafeSubscriptionDb,
+  updateCustomerDb,
+  updateUserSessionTokenDb,
+  verifyAndConsumeClaimCodeDb,
+  verifyBranchGeofence,
+} from '../lib/supabaseDb';
+
+interface ToastMessage {
+  id: number;
+  title: string;
+  detail?: string;
+  tone: 'success' | 'info' | 'warning';
+}
+
+export type PushPermissionStatus = 'granted' | 'denied' | 'default' | 'unsupported';
+
+export interface PushBannerPayload {
+  id: number;
+  title: string;
+  body: string;
+  merchantId: string;
+  merchantName: string;
+  customerId: string;
+  giftLabel: string;
+  imageUrl?: string;
+}
+
+export interface BirthdayFocusRequest {
+  merchantId: string;
+  customerId: string;
+  nonce: number;
+}
+
+export interface PendingQrConfirm {
+  merchant: Merchant;
+  originalBranchName: string;
+  scannedBranchParam?: string;
+  reason: 'outside_gps' | 'different_branch';
+  distanceMeters?: number;
+  latitude?: number;
+  longitude?: number;
+}
+
+function getBrowserNotificationPermission(): PushPermissionStatus {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  return Notification.permission as PushPermissionStatus;
+}
+
+interface PersistedState {
+  customers: CustomerProfile[];
+  activeCustomerId: string;
+  merchants: Merchant[];
+  stampCards: StampCard[];
+  rewards: RewardItem[];
+  vouchers: ActiveVoucher[];
+  transactions: LoyaltyTransaction[];
+  campaigns: MerchantCampaign[];
+  merchantRules: MerchantRules;
+  claimCodes: ClaimCode[];
+  birthdayGreetingsSent: Record<string, string>;
+}
+
+const DEFAULT_STATE: PersistedState = {
+  customers: INITIAL_CUSTOMERS,
+  activeCustomerId: INITIAL_CUSTOMERS[0].id,
+  merchants: INITIAL_MERCHANTS,
+  stampCards: INITIAL_STAMP_CARDS,
+  rewards: INITIAL_REWARDS,
+  vouchers: INITIAL_VOUCHERS,
+  transactions: INITIAL_TRANSACTIONS,
+  campaigns: INITIAL_CAMPAIGNS,
+  merchantRules: INITIAL_MERCHANT_RULES,
+  claimCodes: INITIAL_CLAIM_CODES,
+  birthdayGreetingsSent: {},
+};
+
+function nowDateAndTime() {
+  const now = new Date();
+  const date = now.toISOString().slice(0, 10);
+  const hours = String(now.getHours()).padStart(2, '0');
+  const mins = String(now.getMinutes()).padStart(2, '0');
+  return {date, time: `${hours}:${mins}`};
+}
+
+function makeReference(): string {
+  const num = Math.floor(10000 + Math.random() * 89999);
+  return `WFR-${num}`;
+}
+
+function makeVoucherCode(shortCode: string): string {
+  const digits = Math.floor(1000 + Math.random() * 8999);
+  return `WFR-${digits}-${shortCode}`;
+}
+
+interface WafrContextValue {
+  route: AppRoute;
+  setRoute: (route: AppRoute) => void;
+  authUserProfile: AuthUserProfile | null;
+  authLoading: boolean;
+  authError: string | null;
+  clearAuthError: () => void;
+  signInWithPassword: (email: string, password: string) => Promise<{ok: boolean; message?: string}>;
+  signOut: () => Promise<void>;
+  customerAuthProfile: CustomerAuthProfile | null;
+  customerMembershipsLoading: boolean;
+  customerAuthError: string | null;
+  clearCustomerAuthError: () => void;
+  selectedCustomerCafeId: string | null;
+  setSelectedCustomerCafeId: (cafeId: string | null) => void;
+  pendingQrCafeId: string | null;
+  pendingQrBranchName: string | null;
+  pendingQrConfirm: PendingQrConfirm | null;
+  confirmPendingQrMismatch: () => Promise<void>;
+  cancelPendingQrMismatch: () => void;
+  qrAlerts: QrMismatchAlert[];
+  isJoiningFromQr: boolean;
+  customerSignIn: (identifier: string, password: string) => Promise<{ok: boolean; message?: string}>;
+  customerSignUp: (input: {
+    fullName: string;
+    phone: string;
+    email?: string;
+    password: string;
+  }) => Promise<{ok: boolean; needsEmailConfirmation?: boolean; message?: string}>;
+  customerSignOut: () => Promise<void>;
+  getCustomerRecordForCafe: (cafeId: string) => CustomerProfile | null;
+  ensureCustomerRecordForCafe: (cafeId: string) => Promise<CustomerProfile | null>;
+  getCustomerVouchersForCafe: (cafeId: string) => ActiveVoucher[];
+  getCustomerTransactionsForCafe: (cafeId: string) => LoyaltyTransaction[];
+  getCustomerAllIds: () => Set<string>;
+  customers: CustomerProfile[];
+  activeCustomer: CustomerProfile;
+  setActiveCustomerId: (id: string) => void;
+  addCustomer: (input: {
+    cafeId: string;
+    fullName: string;
+    phone: string;
+    birthDate?: string;
+  }) => Promise<{ok: boolean; duplicate?: boolean; message: string; customer?: CustomerProfile}>;
+  merchants: Merchant[];
+  branchesByMerchant: Record<string, MerchantBranchRecord[]>;
+  stampCards: StampCard[];
+  rewards: RewardItem[];
+  vouchers: ActiveVoucher[];
+  transactions: LoyaltyTransaction[];
+  campaigns: MerchantCampaign[];
+  merchantRules: MerchantRules;
+  claimCodes: ClaimCode[];
+  birthdayGreetingsSent: Record<string, string>;
+  supabaseConnection: SupabaseConnectionState;
+  cafesEmpty: boolean;
+  isSyncingSupabase: boolean;
+  refreshFromSupabase: (customerOverride?: CustomerAuthProfile | null) => Promise<void>;
+  createDemoCafeInSupabase: () => Promise<boolean>;
+  toast: ToastMessage | null;
+  dismissToast: () => void;
+  notify: (title: string, detail?: string, tone?: ToastMessage['tone']) => void;
+  pushPermission: PushPermissionStatus;
+  pushBanner: PushBannerPayload | null;
+  dismissPushBanner: () => void;
+  birthdayFocusRequest: BirthdayFocusRequest | null;
+  clearBirthdayFocusRequest: () => void;
+  requestPushPermission: () => Promise<PushPermissionStatus>;
+  triggerBirthdayPushNotification: (merchantId: string, customerId?: string) => void;
+  openBirthdayGiftFromPush: (merchantId: string, customerId: string) => void;
+  updateCustomerBirthDate: (customerId: string, day: number, month: number) => boolean;
+  simulateCustomerBirthdayToday: (customerId: string, merchantId?: string) => void;
+  updateMerchantBirthdaySettings: (merchantId: string, partial: Partial<BirthdaySettings>) => void;
+  claimBirthdayGift: (
+    merchantId: string,
+    customerId?: string
+  ) => Promise<{ok: boolean; message: string; voucher?: ActiveVoucher; pointsAdded?: number}>;
+  sendBirthdayGreetingSimulation: (
+    merchantId: string,
+    customerId: string
+  ) => {ok: boolean; formattedMessage: string};
+  grantPurchasePoints: (params: {
+    customerId: string;
+    merchantId: string;
+    amountIqd: number;
+    branch: string;
+    employeeName: string;
+    note?: string;
+    includeStamp?: boolean;
+  }) => {pointsEarned: number; reference: string} | null;
+  addStampToCard: (cardId: string, employeeName?: string) => boolean;
+  claimStampCardReward: (cardId: string) => Promise<ActiveVoucher | null>;
+  redeemReward: (rewardId: string, expectedCafeId?: string) => Promise<ActiveVoucher | null>;
+  redeemMerchantPointsVoucher: (merchantId: string) => Promise<ActiveVoucher | null>;
+  verifyVoucherCode: (
+    code: string
+  ) => Promise<{ok: boolean; message: string; voucher?: ActiveVoucher}>;
+  generateClaimCodes: (params: {
+    merchantId: string;
+    count: number;
+    rewardType: ClaimCodeRewardType;
+    value: number;
+  }) => ClaimCode[];
+  redeemClaimCode: (
+    rawCode: string,
+    expectedCafeId?: string
+  ) => Promise<{
+    ok: boolean;
+    reason?: 'invalid' | 'used' | 'wrong_cafe';
+    message: string;
+    claimCode?: ClaimCode;
+  }>;
+  updateMerchantStatus: (merchantId: string, status: MerchantStatus) => void;
+  deleteMerchant: (merchantId: string) => Promise<{ok: boolean}>;
+  updateMerchantDetails: (
+    merchantId: string,
+    input: {
+      name: string;
+      ownerName: string;
+      ownerPhone: string;
+      city: string;
+      branches: number;
+      branchList?: Array<{id?: string; name: string; cashierName?: string; status?: 'نشط' | 'موقوف'}>;
+    }
+  ) => Promise<{ok: boolean; message?: string}>;
+  updateMerchantGpsSettings: (
+    merchantId: string,
+    settings: CafeGpsSettings
+  ) => Promise<{ok: boolean}>;
+  updateMerchantRewardRate: (merchantId: string, rewardRatePercent: number) => void;
+  updateMerchantRewardTitle: (merchantId: string, rewardTitle: string) => boolean;
+  updateMerchantRewardConfig: (
+    merchantId: string,
+    config: {
+      rewardTitle: string;
+      rewardImageUrl: string;
+      rewardImageIsCustom: boolean;
+    }
+  ) => boolean;
+  addMerchantReward: (input: {
+    merchantId: string;
+    title: string;
+    description: string;
+    category: RewardItem['category'];
+    rewardMode?: RewardMode;
+    pointsCost: number;
+    stampsCost?: number;
+    voucherLabel?: string;
+    valueIqd: number;
+    isActive?: boolean;
+    imageUrl?: string;
+  }) => RewardItem | null;
+  updateMerchantReward: (
+    rewardId: string,
+    input: {
+      title: string;
+      description: string;
+      category: RewardItem['category'];
+      rewardMode: RewardMode;
+      pointsCost: number;
+      stampsCost?: number;
+      voucherLabel?: string;
+      valueIqd: number;
+      isActive?: boolean;
+      imageUrl?: string;
+    }
+  ) => boolean;
+  toggleMerchantRewardActive: (rewardId: string) => void;
+  deleteMerchantReward: (rewardId: string) => void;
+  renewMerchantSubscription: (
+    merchantId: string,
+    planId: SubscriptionPlanId,
+    paymentMethod: string
+  ) => Promise<boolean>;
+  addMerchant: (input: {
+    name: string;
+    ownerPhone?: string;
+    ownerEmail?: string;
+    category?: string;
+    city: string;
+    branches: number;
+    branchNames?: string[];
+    contactName: string;
+    rewardRatePercent: number;
+    planId: SubscriptionPlanId;
+    onPersisted?: (merchant: Merchant, branches: MerchantBranchRecord[]) => void;
+  }) => {
+    ok: boolean;
+    message?: string;
+    createdMerchant?: Merchant;
+    createdBranches?: MerchantBranchRecord[];
+    persistingRemotely?: boolean;
+  };
+  updateMerchantRules: (partial: Partial<MerchantRules>) => void;
+  addCampaign: (campaign: Omit<MerchantCampaign, 'id' | 'redemptions'>) => void;
+  resetDemoData: () => void;
+}
+
+function readQueryParamAlias(keys: string[]): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const searchParams = new URLSearchParams(window.location.search);
+    for (const key of keys) {
+      const value = searchParams.get(key);
+      if (value && value.trim()) return value.trim();
+    }
+    if (window.location.hash.includes('?')) {
+      const hashQuery = window.location.hash.slice(window.location.hash.indexOf('?') + 1);
+      const hashParams = new URLSearchParams(hashQuery);
+      for (const key of keys) {
+        const value = hashParams.get(key);
+        if (value && value.trim()) return value.trim();
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readInitialQrCafeId(): string | null {
+  const cleaned = readQueryParamAlias(['cafe', 'cafe_id', 'cafeId']);
+  if (!cleaned || cleaned.length > 128 || !/^[A-Za-z0-9_-]+$/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+function readInitialQrBranchId(): string | null {
+  const cleaned = readQueryParamAlias(['branch', 'branch_id', 'branchId']);
+  if (!cleaned || cleaned.length > 128) return null;
+  return cleaned;
+}
+
+function readInitialQrBranchName(): string | null {
+  const cleaned = readQueryParamAlias(['branchName', 'branch_name']);
+  if (!cleaned || cleaned.length > 128) return null;
+  return cleaned;
+}
+
+function clearQrCafeIdFromUrl(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    let changed = false;
+    for (const key of [
+      'cafe',
+      'cafe_id',
+      'cafeId',
+      'branch',
+      'branch_id',
+      'branchId',
+      'branchName',
+      'branch_name',
+    ]) {
+      if (url.searchParams.has(key)) {
+        url.searchParams.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) {
+      window.history.replaceState({}, document.title, url.toString());
+    }
+  } catch {
+    // Ignore history API restrictions inside sandboxed iframes
+  }
+}
+
+const WafrContext = createContext<WafrContextValue | null>(null);
+
+export function WafrProvider({children}: {children: React.ReactNode}) {
+  const [pendingQrCafeId, setPendingQrCafeId] = useState<string | null>(() => readInitialQrCafeId());
+  const [pendingQrBranchId, setPendingQrBranchId] = useState<string | null>(() =>
+    readInitialQrBranchId()
+  );
+  const [pendingQrBranchName, setPendingQrBranchName] = useState<string | null>(() =>
+    readInitialQrBranchName()
+  );
+  const [pendingQrConfirm, setPendingQrConfirm] = useState<PendingQrConfirm | null>(null);
+  const [qrAlerts, setQrAlerts] = useState<QrMismatchAlert[]>(() => readQrAlertsLocal());
+  const [branchesByMerchant, setBranchesByMerchant] = useState<
+    Record<string, MerchantBranchRecord[]>
+  >({});
+  const [isJoiningFromQr, setIsJoiningFromQr] = useState(false);
+  const processedQrKeyRef = useRef<string | null>(null);
+  const [route, setRouteRaw] = useState<AppRoute>(() =>
+    readInitialQrCafeId() ? 'customer' : 'landing'
+  );
+  const [authUserProfile, setAuthUserProfile] = useState<AuthUserProfile | null>(null);
+  const [customerAuthProfile, setCustomerAuthProfile] = useState<CustomerAuthProfile | null>(null);
+  const [customerMembershipsLoading, setCustomerMembershipsLoading] = useState(false);
+  const customerAuthProfileRef = useRef<CustomerAuthProfile | null>(null);
+  const activeSessionTokenRef = useRef<string | null>(null);
+  useEffect(() => {
+    customerAuthProfileRef.current = customerAuthProfile;
+  }, [customerAuthProfile]);
+  const [customerAuthError, setCustomerAuthError] = useState<string | null>(null);
+  const clearCustomerAuthError = useCallback(() => setCustomerAuthError(null), []);
+  const [selectedCustomerCafeId, setSelectedCustomerCafeId] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const clearAuthError = useCallback(() => setAuthError(null), []);
+  const [state, setState] = useState<PersistedState>(DEFAULT_STATE);
+  const merchantsRef = useRef<Merchant[]>(DEFAULT_STATE.merchants);
+  useEffect(() => {
+    merchantsRef.current = state.merchants;
+  }, [state.merchants]);
+  const [supabaseConnection, setSupabaseConnection] = useState<SupabaseConnectionState>({
+    status: 'checking',
+    message: 'جارٍ التحقق من الاتصال...',
+  });
+  const [cafesEmpty, setCafesEmpty] = useState(false);
+  const [isSyncingSupabase, setIsSyncingSupabase] = useState(false);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [pushPermission, setPushPermission] = useState<PushPermissionStatus>(() =>
+    getBrowserNotificationPermission()
+  );
+  const [pushBanner, setPushBanner] = useState<PushBannerPayload | null>(null);
+  const [birthdayFocusRequest, setBirthdayFocusRequest] =
+    useState<BirthdayFocusRequest | null>(null);
+
+  const dismissPushBanner = useCallback(() => setPushBanner(null), []);
+  const clearBirthdayFocusRequest = useCallback(() => setBirthdayFocusRequest(null), []);
+
+  useEffect(() => {
+    if (!pushBanner) return;
+    const timer = window.setTimeout(() => {
+      setPushBanner((curr) => (curr && curr.id === pushBanner.id ? null : curr));
+    }, 10000);
+    return () => window.clearTimeout(timer);
+  }, [pushBanner]);
+
+  const refreshFromSupabase = useCallback(
+    async (customerOverride?: CustomerAuthProfile | null) => {
+      setIsSyncingSupabase(true);
+      const effectiveCustomer =
+        customerOverride !== undefined ? customerOverride : customerAuthProfileRef.current;
+      if (effectiveCustomer) {
+        setCustomerMembershipsLoading(true);
+      }
+
+      try {
+        const [hydrated, publicCafes, userCustomerRows, fetchedAlerts, fetchedBranches] =
+          await Promise.all([
+            fetchAllFromSupabase(),
+            effectiveCustomer ? fetchPublicCafesDb() : Promise.resolve([]),
+            effectiveCustomer
+              ? fetchCustomersByUserDb(effectiveCustomer.id, effectiveCustomer.phone)
+              : Promise.resolve([]),
+            fetchQrAlertsDb(),
+            fetchAllBranchesMapDb(),
+          ]);
+
+        setSupabaseConnection(hydrated.connection);
+        setCafesEmpty(hydrated.cafesEmpty);
+        setQrAlerts(fetchedAlerts);
+        setBranchesByMerchant((prev) => ({...prev, ...fetchedBranches}));
+
+        const mappedUserCustomers = userCustomerRows.map(mapDbCustomerToProfile);
+
+        setState((prev) => {
+          // 1) Merge merchants: prefer freshly fetched DB rows and normalize governorate uniformly
+          const merchantsById = new Map<string, Merchant>();
+          if (hydrated.connection.status === 'connected') {
+            hydrated.merchants.forEach((m) => merchantsById.set(m.id, m));
+          } else {
+            prev.merchants.forEach((m) => merchantsById.set(m.id, m));
+          }
+          publicCafes.forEach((cafe) => {
+            const existing = merchantsById.get(cafe.id);
+            if (!existing) {
+              merchantsById.set(cafe.id, cafe);
+            } else {
+              merchantsById.set(cafe.id, {
+                ...existing,
+                ...cafe,
+                city: normalizeIraqiGovernorate(cafe.city || existing.city),
+              });
+            }
+          });
+          const nextMerchants = (
+            merchantsById.size > 0 ? Array.from(merchantsById.values()) : prev.merchants
+          ).map((m) => {
+            const knownBranches = fetchedBranches[m.id];
+            if (knownBranches && knownBranches.length > 0 && knownBranches.length !== m.branches) {
+              return {...m, branches: Math.max(m.branches || 1, knownBranches.length)};
+            }
+            return m;
+          });
+
+          // 2) Merge customers atomically so restored user memberships are NEVER wiped
+          const customersById = new Map<string, CustomerProfile>();
+          if (hydrated.connection.status === 'connected' && hydrated.customers.length > 0) {
+            hydrated.customers.forEach((c) => customersById.set(c.id, c));
+          } else {
+            prev.customers.forEach((c) => customersById.set(c.id, c));
+          }
+          // Overlay freshly queried rows for the signed-in customer (matched by user_id / phone variants)
+          mappedUserCustomers.forEach((mapped) => {
+            const existing = customersById.get(mapped.id);
+            customersById.set(
+              mapped.id,
+              existing ? {...existing, ...mapped, userId: mapped.userId || existing.userId} : mapped
+            );
+          });
+          const nextCustomers =
+            customersById.size > 0 ? Array.from(customersById.values()) : prev.customers;
+
+          if (hydrated.connection.status === 'connected') {
+            return {
+              ...prev,
+              merchants: nextMerchants,
+              customers: nextCustomers,
+              activeCustomerId:
+                hydrated.customers.length > 0 ? hydrated.customers[0].id : prev.activeCustomerId,
+              claimCodes: hydrated.claimCodes,
+              vouchers: hydrated.vouchers,
+              transactions: hydrated.transactions,
+              rewards: hydrated.rewards,
+            };
+          }
+
+          return {
+            ...prev,
+            merchants: nextMerchants,
+            customers: nextCustomers,
+          };
+        });
+      } catch (err) {
+        console.error('[WAFR Sync] Failed to refresh data:', err);
+        setSupabaseConnection({
+          status: 'error',
+          message: 'تعذر الوصول إلى الخادم حالياً',
+          lastCheckedAt: nowDateAndTime().time,
+        });
+      } finally {
+        setIsSyncingSupabase(false);
+        if (effectiveCustomer) {
+          setCustomerMembershipsLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void refreshFromSupabase();
+  }, [refreshFromSupabase]);
+
+  const setRoute = useCallback(
+    (next: AppRoute) => {
+      if (authUserProfile) {
+        if (authUserProfile.role === 'staff' && (next === 'admin' || next === 'merchant')) {
+          setRouteRaw('employee');
+          window.scrollTo({top: 0, behavior: 'smooth'});
+          return;
+        }
+        if (authUserProfile.role === 'owner' && next === 'admin') {
+          setRouteRaw('merchant');
+          window.scrollTo({top: 0, behavior: 'smooth'});
+          return;
+        }
+      }
+      setRouteRaw(next);
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    },
+    [authUserProfile]
+  );
+
+  // Helper to build a customer profile strictly from authenticated Supabase user metadata
+  const buildCustomerAuthProfile = useCallback(
+    (user: {
+      id: string;
+      email?: string | null;
+      user_metadata?: Record<string, unknown> | null;
+    }): CustomerAuthProfile => {
+      const meta = (user.user_metadata || {}) as Record<string, unknown>;
+      const rawEmail = (user.email || '').trim().toLowerCase();
+      const isAlias = isCustomerPhoneAliasEmail(rawEmail);
+      const phoneFromMeta =
+        typeof meta.phone === 'string' ? normalizeIraqPhoneLocal(meta.phone) : '';
+      const phoneFromEmail = isAlias ? extractPhoneFromAliasEmail(rawEmail) : '';
+      const phone = phoneFromMeta || phoneFromEmail || '';
+      const fullName =
+        (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
+        (typeof meta.name === 'string' && meta.name.trim()) ||
+        (phone ? `زبون ${phone.slice(-4)}` : 'زبون وفر');
+      const displayIdentifier = isAlias ? phone || rawEmail : rawEmail || phone;
+      return {
+        id: user.id,
+        fullName,
+        phone,
+        email: rawEmail,
+        displayIdentifier,
+        isPhoneAliasEmail: isAlias,
+      };
+    },
+    []
+  );
+
+  // Restore real Supabase Auth session on mount and stay synced with auth changes
+  useEffect(() => {
+    let active = true;
+
+    const loadSessionProfile = async (session: {
+      user: {id: string; email?: string | null; user_metadata?: Record<string, unknown> | null};
+      access_token?: string | null;
+    }) => {
+      const user = session.user;
+      const metaRole = String(user.user_metadata?.role || '').trim().toLowerCase();
+      const isPhoneAlias = isCustomerPhoneAliasEmail(user.email);
+      const isMarkedCustomer = metaRole === 'customer' || isPhoneAlias;
+
+      // Phone-alias accounts are strictly unified customer accounts and never have staff/admin roles
+      if (isPhoneAlias) {
+        const customerProfile = buildCustomerAuthProfile(user);
+        customerAuthProfileRef.current = customerProfile;
+        setAuthUserProfile(null);
+        setAuthError(null);
+        setCustomerAuthError(null);
+        setCustomerAuthProfile(customerProfile);
+        await refreshFromSupabase(customerProfile);
+        return;
+      }
+
+      // Always check staff/owner/admin table first so roles come ONLY from user_profiles
+      const {profile, error} = await fetchUserProfileDb(
+        user.id,
+        user.email,
+        session.access_token,
+        {silentNotFound: isMarkedCustomer}
+      );
+      if (!active) return;
+
+      if (profile && !error) {
+        let enrichedProfile: AuthUserProfile = profile;
+        // Enforce branch/device binding for staff accounts on session restore
+        if (profile.role === 'staff' && profile.cafeId) {
+          const deviceId = getOrCreateDeviceId();
+          const binding = await fetchUserBranchBindingDb(profile.id);
+          if (!active) return;
+          const cafeMerchant = merchantsRef.current.find((m) => m.id === profile.cafeId);
+          const firstBranch = readCafeBranchesLocal(profile.cafeId)[0];
+          const assignedBranchName =
+            binding.branchName || firstBranch?.name || cafeMerchant?.name || 'الفرع الأول';
+          if (binding.boundDeviceId && binding.boundDeviceId !== deviceId) {
+            clearActiveSessionTokenLocal(profile.id);
+            activeSessionTokenRef.current = null;
+            setAuthUserProfile(null);
+            setCustomerAuthProfile(null);
+            setAuthError(`هذا الحساب خاص بفرع ${assignedBranchName} فقط`);
+            setRouteRaw('employee');
+            await supabase.auth.signOut();
+            return;
+          }
+          enrichedProfile = {
+            ...profile,
+            branchName: assignedBranchName,
+            boundDeviceId: binding.boundDeviceId || deviceId,
+          };
+        }
+
+        // Single-session lock check for branch/owner/staff accounts on session restore
+        if (profile.role === 'staff' || profile.role === 'owner') {
+          const localToken = getActiveSessionTokenLocal(profile.id);
+          const {token: dbToken} = await fetchUserSessionTokenDb(profile.id);
+          if (!active) return;
+
+          if (localToken && dbToken && localToken !== dbToken) {
+            clearActiveSessionTokenLocal(profile.id);
+            activeSessionTokenRef.current = null;
+            setAuthUserProfile(null);
+            setCustomerAuthProfile(null);
+            setAuthError(SESSION_REPLACED_MESSAGE);
+            setRouteRaw(profile.role === 'owner' ? 'merchant' : 'employee');
+            await supabase.auth.signOut();
+            return;
+          }
+
+          const tokenToKeep = localToken || dbToken || generateSessionToken();
+          activeSessionTokenRef.current = tokenToKeep;
+          setActiveSessionTokenLocal(profile.id, tokenToKeep);
+          if (!dbToken && !localToken) {
+            void updateUserSessionTokenDb(profile.id, tokenToKeep);
+          }
+        }
+        setAuthError(null);
+        setCustomerAuthError(null);
+        setAuthUserProfile(enrichedProfile);
+        setCustomerAuthProfile(null);
+        return;
+      }
+
+      if (isMarkedCustomer) {
+        const customerProfile = buildCustomerAuthProfile(user);
+        customerAuthProfileRef.current = customerProfile;
+        setAuthUserProfile(null);
+        setAuthError(null);
+        setCustomerAuthError(null);
+        setCustomerAuthProfile(customerProfile);
+        await refreshFromSupabase(customerProfile);
+        return;
+      }
+
+      // Neither a verified staff/owner/admin nor a customer account
+      setAuthUserProfile(null);
+      setCustomerAuthProfile(null);
+      setAuthError(error || 'تعذر التحقق من صلاحيات الحساب.');
+      await supabase.auth.signOut();
+    };
+
+    const initAuth = async () => {
+      try {
+        const {data} = await supabase.auth.getSession();
+        const session = data.session;
+        if (session?.user) {
+          await loadSessionProfile(session);
+        } else if (active) {
+          setAuthUserProfile(null);
+          setCustomerAuthProfile(null);
+        }
+      } catch {
+        if (active) {
+          setAuthUserProfile(null);
+          setCustomerAuthProfile(null);
+        }
+      } finally {
+        if (active) setAuthLoading(false);
+      }
+    };
+
+    void initAuth();
+
+    const {data: listener} = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      if (event === 'SIGNED_OUT' || !session?.user) {
+        setAuthUserProfile(null);
+        setCustomerAuthProfile(null);
+        setSelectedCustomerCafeId(null);
+        return;
+      }
+      if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+        void loadSessionProfile(session);
+      }
+    });
+
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [buildCustomerAuthProfile]);
+
+  const signInWithPassword = useCallback(
+    async (email: string, password: string): Promise<{ok: boolean; message?: string}> => {
+      setAuthError(null);
+      try {
+        const {data, error} = await supabase.auth.signInWithPassword({
+          email: email.trim().toLowerCase(),
+          password: normalizePasswordDigits(password),
+        });
+        if (error || !data.user) {
+          const isExpectedCredentialError =
+            error?.code === 'invalid_credentials' ||
+            error?.code === 'email_not_confirmed' ||
+            /invalid login credentials|email not confirmed/i.test(error?.message || '');
+          if (!isExpectedCredentialError) {
+            console.error('[WAFR Auth] signInWithPassword failed:', {
+              code: error?.code,
+              message: error?.message,
+              status: error?.status,
+            });
+          }
+          const message = mapAuthErrorMessage(error?.message);
+          setAuthError(message);
+          return {ok: false, message};
+        }
+
+        const {profile, error: profileError} = await fetchUserProfileDb(
+          data.user.id,
+          data.user.email,
+          data.session?.access_token
+        );
+        if (!profile || profileError) {
+          await supabase.auth.signOut();
+          const message =
+            profileError ||
+            'حسابك غير مفعّل أو لم تُحدّد له صلاحية بعد. يرجى التواصل مع إدارة المنصة.';
+          setAuthUserProfile(null);
+          setCustomerAuthProfile(null);
+          setAuthError(message);
+          return {ok: false, message};
+        }
+
+        let finalProfile: AuthUserProfile = profile;
+        // Rule 2: Prevent opening a cashier/branch account from another branch or unauthorized device
+        if (profile.role === 'staff' && profile.cafeId) {
+          const deviceId = getOrCreateDeviceId();
+          const binding = await fetchUserBranchBindingDb(profile.id);
+          const cafeMerchant = merchantsRef.current.find((m) => m.id === profile.cafeId);
+          const firstBranch = readCafeBranchesLocal(profile.cafeId)[0];
+          const assignedBranchName =
+            binding.branchName || firstBranch?.name || cafeMerchant?.name || 'الفرع الأول';
+          const branchMessage = `هذا الحساب خاص بفرع ${assignedBranchName} فقط`;
+
+          const urlBranch = readInitialQrBranchId();
+          const branchParamMismatch =
+            Boolean(urlBranch) &&
+            urlBranch!.toLowerCase() !== (firstBranch?.id || '').toLowerCase() &&
+            urlBranch!.toLowerCase() !== assignedBranchName.toLowerCase();
+
+          let outsideGps = false;
+          if (cafeMerchant?.gpsLockEnabled) {
+            const geoCheck = await verifyBranchGeofence(cafeMerchant);
+            if (!geoCheck.ok && geoCheck.reason === 'outside') {
+              outsideGps = true;
+            }
+          }
+
+          if (
+            (binding.boundDeviceId && binding.boundDeviceId !== deviceId) ||
+            branchParamMismatch ||
+            outsideGps
+          ) {
+            await supabase.auth.signOut();
+            setAuthUserProfile(null);
+            setCustomerAuthProfile(null);
+            setAuthError(branchMessage);
+            return {ok: false, message: branchMessage};
+          }
+
+          if (!binding.boundDeviceId) {
+            void bindUserDeviceDb(profile.id, deviceId);
+          }
+          finalProfile = {
+            ...profile,
+            branchName: assignedBranchName,
+            boundDeviceId: binding.boundDeviceId || deviceId,
+          };
+        }
+
+        // Issue a fresh unique session_token for branch/owner/staff accounts to end previous sessions
+        if (profile.role === 'staff' || profile.role === 'owner') {
+          const freshToken = generateSessionToken();
+          activeSessionTokenRef.current = freshToken;
+          setActiveSessionTokenLocal(profile.id, freshToken);
+          await updateUserSessionTokenDb(profile.id, freshToken);
+        } else {
+          activeSessionTokenRef.current = null;
+        }
+
+        setAuthUserProfile(finalProfile);
+        setCustomerAuthProfile(null);
+        setAuthError(null);
+        await refreshFromSupabase();
+
+        if (profile.role === 'admin') {
+          setRouteRaw('admin');
+        } else if (profile.role === 'owner') {
+          setRouteRaw('merchant');
+        } else {
+          setRouteRaw('employee');
+        }
+        window.scrollTo({top: 0, behavior: 'smooth'});
+        return {ok: true};
+      } catch (err) {
+        console.error('[WAFR Auth] Unexpected sign-in exception:', err);
+        const message = 'تعذر الاتصال بالخادم حالياً. يرجى المحاولة مرة أخرى.';
+        setAuthError(message);
+        return {ok: false, message};
+      }
+    },
+    [refreshFromSupabase]
+  );
+
+  const customerSignIn = useCallback(
+    async (identifier: string, password: string): Promise<{ok: boolean; message?: string}> => {
+      setCustomerAuthError(null);
+      const trimmed = identifier.trim();
+      if (!trimmed) {
+        const message = 'يرجى إدخال رقم الهاتف العراقي أو البريد الإلكتروني.';
+        setCustomerAuthError(message);
+        return {ok: false, message};
+      }
+      if (!password) {
+        const message = 'يرجى إدخال كلمة المرور.';
+        setCustomerAuthError(message);
+        return {ok: false, message};
+      }
+
+      const isEmail = trimmed.includes('@');
+      let authEmail = trimmed.toLowerCase();
+      if (!isEmail) {
+        if (!isValidIraqPhone(trimmed)) {
+          const message =
+            'يرجى إدخال رقم هاتف عراقي صحيح مكون من 11 رقماً يبدأ بـ 07 (مثال: 07701234567) أو بريد إلكتروني صحيح.';
+          setCustomerAuthError(message);
+          return {ok: false, message};
+        }
+        authEmail = toCustomerAuthEmail(trimmed);
+      }
+
+      try {
+        const {data, error} = await supabase.auth.signInWithPassword({
+          email: authEmail,
+          password: normalizePasswordDigits(password),
+        });
+        if (error || !data.user) {
+          const isExpectedCredentialError =
+            error?.code === 'invalid_credentials' ||
+            error?.code === 'email_not_confirmed' ||
+            /invalid login credentials|email not confirmed/i.test(error?.message || '');
+          if (!isExpectedCredentialError) {
+            console.error('[WAFR CustomerAuth] signIn failed:', {
+              code: error?.code,
+              message: error?.message,
+            });
+          }
+          const message = mapCustomerAuthErrorMessage(error?.message, 'signin');
+          setCustomerAuthError(message);
+          return {ok: false, message};
+        }
+
+        const profile = buildCustomerAuthProfile(data.user);
+        customerAuthProfileRef.current = profile;
+        setAuthUserProfile(null);
+        setAuthError(null);
+        setCustomerAuthProfile(profile);
+        setCustomerAuthError(null);
+        setSelectedCustomerCafeId(null);
+        await refreshFromSupabase(profile);
+        setRouteRaw('customer');
+        window.scrollTo({top: 0, behavior: 'smooth'});
+        setToast({
+          id: Date.now(),
+          title: `أهلاً بك يا ${profile.fullName}`,
+          detail: 'تم فتح حسابك الموحّد وعرض بطاقاتك والأنشطة التجارية',
+          tone: 'success',
+        });
+        return {ok: true};
+      } catch (err) {
+        console.error('[WAFR CustomerAuth] unexpected sign-in error:', err);
+        const message = 'تعذر الاتصال بالخادم حالياً. يرجى المحاولة مرة أخرى.';
+        setCustomerAuthError(message);
+        return {ok: false, message};
+      }
+    },
+    [buildCustomerAuthProfile, refreshFromSupabase]
+  );
+
+  const customerSignUp = useCallback(
+    async (input: {
+      fullName: string;
+      phone: string;
+      email?: string;
+      password: string;
+    }): Promise<{ok: boolean; needsEmailConfirmation?: boolean; message?: string}> => {
+      setCustomerAuthError(null);
+      const fullName = input.fullName.trim();
+      const normalizedPhone = normalizeIraqPhoneLocal(input.phone);
+      const rawEmail = (input.email || '').trim().toLowerCase();
+      const password = normalizePasswordDigits(input.password);
+
+      if (!fullName) {
+        const message = 'يرجى إدخال اسمك الكامل.';
+        setCustomerAuthError(message);
+        return {ok: false, message};
+      }
+      if (!isValidIraqPhone(normalizedPhone)) {
+        const message =
+          'يرجى إدخال رقم هاتف عراقي صحيح مكون من 11 رقماً يبدأ بـ 07 (مثال: 07701234567).';
+        setCustomerAuthError(message);
+        return {ok: false, message};
+      }
+      if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+        const message = 'يرجى إدخال بريد إلكتروني صحيح أو ترك الحقل فارغاً.';
+        setCustomerAuthError(message);
+        return {ok: false, message};
+      }
+      if (!password) {
+        const message = 'يرجى إدخال كلمة المرور.';
+        setCustomerAuthError(message);
+        return {ok: false, message};
+      }
+
+      const authEmail = rawEmail || toCustomerAuthEmail(normalizedPhone);
+
+      try {
+        const {data, error} = await supabase.auth.signUp({
+          email: authEmail,
+          password,
+          options: {
+            data: {
+              role: 'customer',
+              full_name: fullName,
+              phone: normalizedPhone,
+            },
+          },
+        });
+
+        if (error) {
+          console.error('[WAFR CustomerAuth] signUp failed:', {
+            code: error.code,
+            message: error.message,
+          });
+          const message = mapCustomerAuthErrorMessage(error.message, 'signup');
+          setCustomerAuthError(message);
+          return {ok: false, message};
+        }
+
+        if (!data.user) {
+          const message = 'تعذر إنشاء الحساب حالياً. يرجى المحاولة مرة أخرى.';
+          setCustomerAuthError(message);
+          return {ok: false, message};
+        }
+
+        // If email confirmation is required by remote settings and no session was returned
+        if (!data.session) {
+          const message = rawEmail
+            ? 'تم إنشاء حسابك بنجاح! يرجى تأكيد بريدك الإلكتروني عبر الرابط المرسل إليك ثم تسجيل الدخول.'
+            : 'تم إنشاء حسابك بنجاح! يمكنك الآن تسجيل الدخول برقم هاتفك وكلمة المرور.';
+          setCustomerAuthError(null);
+          return {ok: true, needsEmailConfirmation: true, message};
+        }
+
+        const profile = buildCustomerAuthProfile(data.user);
+        const fullProfile: CustomerAuthProfile = {
+          ...profile,
+          fullName,
+          phone: normalizedPhone,
+        };
+        customerAuthProfileRef.current = fullProfile;
+        setAuthUserProfile(null);
+        setAuthError(null);
+        setCustomerAuthProfile(fullProfile);
+        setCustomerAuthError(null);
+        setSelectedCustomerCafeId(null);
+        await refreshFromSupabase(fullProfile);
+        setRouteRaw('customer');
+        window.scrollTo({top: 0, behavior: 'smooth'});
+        setToast({
+          id: Date.now(),
+          title: `تم إنشاء حسابك بنجاح يا ${fullName}`,
+          detail: 'كل بطاقاتك ونقاطك في مختلف الأنشطة أصبحت في مكان واحد',
+          tone: 'success',
+        });
+        return {ok: true};
+      } catch (err) {
+        console.error('[WAFR CustomerAuth] unexpected sign-up error:', err);
+        const message = 'تعذر الاتصال بالخادم حالياً. يرجى المحاولة مرة أخرى.';
+        setCustomerAuthError(message);
+        return {ok: false, message};
+      }
+    },
+    [buildCustomerAuthProfile, refreshFromSupabase]
+  );
+
+  const customerSignOut = useCallback(async () => {
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // Ignore network sign-out errors and clear local state
+    }
+    customerAuthProfileRef.current = null;
+    setCustomerAuthProfile(null);
+    setCustomerMembershipsLoading(false);
+    setCustomerAuthError(null);
+    setSelectedCustomerCafeId(null);
+    // Drop ephemeral local-only customer records so the next login strictly restores from DB
+    setState((prev) => ({
+      ...prev,
+      customers: prev.customers.filter((c) => !c.id.startsWith('cus-')),
+    }));
+    setRouteRaw('customer');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    setToast({
+      id: Date.now(),
+      title: 'تم تسجيل الخروج من حسابك بنجاح',
+      tone: 'info',
+    });
+  }, []);
+
+  // Watch single-session lock for branch/owner/staff accounts across devices (DB poll) and tabs (storage event)
+  useEffect(() => {
+    const profile = authUserProfile;
+    if (!profile || (profile.role !== 'staff' && profile.role !== 'owner')) return;
+
+    let cancelled = false;
+    const storageKey = getSessionTokenStorageKey(profile.id);
+
+    const forceKick = async () => {
+      if (cancelled) return;
+      cancelled = true;
+      clearActiveSessionTokenLocal(profile.id);
+      activeSessionTokenRef.current = null;
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Ignore network errors while terminating kicked session
+      }
+      setAuthUserProfile(null);
+      setCustomerAuthProfile(null);
+      setAuthError(SESSION_REPLACED_MESSAGE);
+      setRouteRaw(profile.role === 'owner' ? 'merchant' : 'employee');
+      setToast({
+        id: Date.now(),
+        title: 'تم إنهاء الجلسة',
+        detail: SESSION_REPLACED_MESSAGE,
+        tone: 'warning',
+      });
+    };
+
+    const verifyTokenWithDb = async () => {
+      if (cancelled) return;
+      const myToken = activeSessionTokenRef.current || getActiveSessionTokenLocal(profile.id);
+      if (!myToken) return;
+      const {token: dbToken, columnMissing} = await fetchUserSessionTokenDb(profile.id);
+      if (cancelled || columnMissing || !dbToken) return;
+      if (dbToken !== myToken) {
+        await forceKick();
+      }
+    };
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== storageKey || !e.newValue) return;
+      const myToken = activeSessionTokenRef.current;
+      if (myToken && e.newValue !== myToken) {
+        void forceKick();
+      }
+    };
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void verifyTokenWithDb();
+      }
+    };
+
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    const intervalId = window.setInterval(() => {
+      void verifyTokenWithDb();
+    }, 15000);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.clearInterval(intervalId);
+    };
+  }, [authUserProfile]);
+
+  const signOut = useCallback(async () => {
+    const currentId = authUserProfile?.id;
+    if (currentId) {
+      clearActiveSessionTokenLocal(currentId);
+    }
+    activeSessionTokenRef.current = null;
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // Ignore network sign-out errors and clear local session state
+    }
+    setAuthUserProfile(null);
+    setCustomerAuthProfile(null);
+    setSelectedCustomerCafeId(null);
+    setAuthError(null);
+    setRouteRaw('landing');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    setToast({
+      id: Date.now(),
+      title: 'تم تسجيل الخروج بنجاح',
+      tone: 'info',
+    });
+  }, [authUserProfile?.id]);
+
+  const notify = useCallback(
+    (title: string, detail?: string, tone: ToastMessage['tone'] = 'success') => {
+      const id = Date.now();
+      setToast({id, title, detail, tone});
+    },
+    []
+  );
+
+  const dismissToast = useCallback(() => setToast(null), []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => {
+      setToast((curr) => (curr && curr.id === toast.id ? null : curr));
+    }, 3600);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const getCustomerRecordForCafe = useCallback(
+    (cafeId: string): CustomerProfile | null => {
+      if (!cafeId) return null;
+      if (customerAuthProfile) {
+        // 1) Primary strict match by (user_id, cafe_id)
+        const byUserId = state.customers.find(
+          (c) => c.cafeId === cafeId && c.userId === customerAuthProfile.id
+        );
+        if (byUserId) return byUserId;
+
+        // 2) Legacy fallback match for unlinked rows with matching Iraqi phone or email
+        const byLegacy = state.customers.find((c) => {
+          if (c.cafeId !== cafeId) return false;
+          if (c.userId && c.userId !== customerAuthProfile.id) return false;
+          if (customerAuthProfile.phone && phonesMatchIraq(c.phone, customerAuthProfile.phone)) {
+            return true;
+          }
+          if (
+            !customerAuthProfile.isPhoneAliasEmail &&
+            customerAuthProfile.email &&
+            c.email &&
+            c.email.trim().toLowerCase() === customerAuthProfile.email.trim().toLowerCase()
+          ) {
+            return true;
+          }
+          return false;
+        });
+        return byLegacy ?? null;
+      }
+      // For staff/admin/unauthenticated demo views, never cross-match another cafe's customer if cafeId is set
+      const active =
+        state.customers.find((c) => c.id === state.activeCustomerId) ?? state.customers[0];
+      if (!active) return null;
+      if (active.cafeId && active.cafeId !== cafeId) return null;
+      return active;
+    },
+    [customerAuthProfile, state.activeCustomerId, state.customers]
+  );
+
+  const getCustomerAllIds = useCallback((): Set<string> => {
+    const ids = new Set<string>();
+    if (!customerAuthProfile) {
+      if (state.activeCustomerId) ids.add(state.activeCustomerId);
+      return ids;
+    }
+    state.customers.forEach((c) => {
+      if (c.userId === customerAuthProfile.id) {
+        ids.add(c.id);
+        return;
+      }
+      if (c.userId && c.userId !== customerAuthProfile.id) {
+        return;
+      }
+      if (customerAuthProfile.phone && phonesMatchIraq(c.phone, customerAuthProfile.phone)) {
+        ids.add(c.id);
+      } else if (
+        !customerAuthProfile.isPhoneAliasEmail &&
+        customerAuthProfile.email &&
+        c.email &&
+        c.email.trim().toLowerCase() === customerAuthProfile.email.trim().toLowerCase()
+      ) {
+        ids.add(c.id);
+      }
+    });
+    return ids;
+  }, [customerAuthProfile, state.activeCustomerId, state.customers]);
+
+  const getCustomerVouchersForCafe = useCallback(
+    (cafeId: string): ActiveVoucher[] => {
+      if (!cafeId) return [];
+      const record = getCustomerRecordForCafe(cafeId);
+      if (customerAuthProfile) {
+        if (!record) return [];
+        return state.vouchers.filter(
+          (v) => v.merchantId === cafeId && (!v.customerId || v.customerId === record.id)
+        );
+      }
+      return state.vouchers.filter((v) => v.merchantId === cafeId);
+    },
+    [customerAuthProfile, getCustomerRecordForCafe, state.vouchers]
+  );
+
+  const getCustomerTransactionsForCafe = useCallback(
+    (cafeId: string): LoyaltyTransaction[] => {
+      if (!cafeId) return [];
+      const record = getCustomerRecordForCafe(cafeId);
+      if (customerAuthProfile) {
+        if (!record) return [];
+        return state.transactions.filter(
+          (t) => t.merchantId === cafeId && t.customerId === record.id
+        );
+      }
+      return state.transactions.filter((t) => t.merchantId === cafeId);
+    },
+    [customerAuthProfile, getCustomerRecordForCafe, state.transactions]
+  );
+
+  const ensureCustomerRecordForCafe = useCallback(
+    async (cafeId: string): Promise<CustomerProfile | null> => {
+      const existing = getCustomerRecordForCafe(cafeId);
+      if (existing) return existing;
+      if (!customerAuthProfile) return null;
+
+      const merchant = state.merchants.find((m) => m.id === cafeId);
+      const phone = customerAuthProfile.phone;
+      const fullName = customerAuthProfile.fullName;
+
+      if (supabaseConnection.status === 'connected' && isValidUuid(cafeId)) {
+        const remoteExisting = await findCustomerForCafeByUserDb(
+          cafeId,
+          customerAuthProfile.id,
+          phone
+        );
+        if (remoteExisting.data) {
+          const mapped = mapDbCustomerToProfile(remoteExisting.data);
+          const synced: CustomerProfile = {
+            ...mapped,
+            userId: mapped.userId || customerAuthProfile.id,
+            cafeId,
+            favoriteBranch: merchant?.name || mapped.favoriteBranch,
+          };
+          setState((prev) => ({
+            ...prev,
+            customers: prev.customers.some((c) => c.id === synced.id)
+              ? prev.customers.map((c) => (c.id === synced.id ? synced : c))
+              : [synced, ...prev.customers],
+          }));
+          return synced;
+        }
+
+        if (phone) {
+          const inserted = await insertCustomerDb({
+            cafe_id: cafeId,
+            user_id: customerAuthProfile.id,
+            full_name: fullName,
+            phone,
+            points_balance: 0,
+          });
+          if (inserted.data) {
+            const mapped = mapDbCustomerToProfile(inserted.data);
+            const created: CustomerProfile = {
+              ...mapped,
+              userId: customerAuthProfile.id,
+              cafeId,
+              name: fullName,
+              phone,
+              email: customerAuthProfile.isPhoneAliasEmail ? '' : customerAuthProfile.email,
+              favoriteBranch: merchant?.name || mapped.favoriteBranch,
+            };
+            setState((prev) => ({
+              ...prev,
+              customers: prev.customers.some((c) => c.id === created.id)
+                ? prev.customers
+                : [created, ...prev.customers],
+            }));
+            return created;
+          }
+          if (inserted.duplicate) {
+            const recovered = await findCustomerForCafeByUserDb(
+              cafeId,
+              customerAuthProfile.id,
+              phone
+            );
+            if (recovered.data) {
+              const mapped = mapDbCustomerToProfile(recovered.data);
+              const synced: CustomerProfile = {
+                ...mapped,
+                userId: mapped.userId || customerAuthProfile.id,
+                cafeId,
+                favoriteBranch: merchant?.name || mapped.favoriteBranch,
+              };
+              setState((prev) => ({
+                ...prev,
+                customers: prev.customers.some((c) => c.id === synced.id)
+                  ? prev.customers.map((c) => (c.id === synced.id ? synced : c))
+                  : [synced, ...prev.customers],
+              }));
+              return synced;
+            }
+          }
+          if (inserted.error) {
+            console.error('[WAFR Customer] Failed to create per-cafe customer record:', inserted.error);
+          }
+        }
+      }
+
+      // Safe local-only fallback isolated strictly to this cafeId and user_id
+      const localRecord: CustomerProfile = {
+        id: `cus-${cafeId.slice(0, 6)}-${Date.now()}`,
+        userId: customerAuthProfile.id,
+        cafeId,
+        name: fullName,
+        phone: phone || '',
+        email: customerAuthProfile.isPhoneAliasEmail ? '' : customerAuthProfile.email,
+        memberCode: `WFR-${(merchant?.shortCode || 'USR').slice(0, 3)}-${Math.floor(1000 + Math.random() * 8999)}`,
+        tier: 'فضي',
+        points: 0,
+        lifetimePoints: 0,
+        totalVisits: 0,
+        totalSavedIqd: 0,
+        joinedAt: new Date().toISOString().slice(0, 10),
+        favoriteBranch: merchant?.name || 'نشاط تجاري شريك',
+        birthdayClaimedYears: {},
+      };
+      setState((prev) => ({
+        ...prev,
+        customers: [localRecord, ...prev.customers],
+      }));
+      return localRecord;
+    },
+    [customerAuthProfile, getCustomerRecordForCafe, state.merchants, supabaseConnection.status]
+  );
+
+  // Keep customer hub synchronized when connection state transitions or customer restores session
+  useEffect(() => {
+    if (!customerAuthProfile || supabaseConnection.status === 'checking') return;
+    let cancelled = false;
+
+    const syncCustomerHub = async () => {
+      setCustomerMembershipsLoading(true);
+      try {
+        const [publicCafes, rows] = await Promise.all([
+          fetchPublicCafesDb(),
+          fetchCustomersByUserDb(customerAuthProfile.id, customerAuthProfile.phone),
+        ]);
+        if (cancelled) return;
+
+        const mappedRows = rows.map(mapDbCustomerToProfile);
+        setState((prev) => {
+          let changed = false;
+          let nextMerchants = prev.merchants;
+          if (publicCafes.length > 0) {
+            const merchantsById = new Map(prev.merchants.map((m) => [m.id, m]));
+            let merchantsChanged = false;
+            publicCafes.forEach((cafe) => {
+              const existing = merchantsById.get(cafe.id);
+              if (!existing) {
+                merchantsById.set(cafe.id, cafe);
+                merchantsChanged = true;
+              } else {
+                const resolvedCity = normalizeIraqiGovernorate(cafe.city || existing.city);
+                if (resolvedCity !== existing.city) {
+                  merchantsById.set(cafe.id, {...existing, city: resolvedCity});
+                  merchantsChanged = true;
+                }
+              }
+            });
+            if (merchantsChanged) {
+              nextMerchants = Array.from(merchantsById.values());
+              changed = true;
+            }
+          }
+
+          let nextCustomers = prev.customers;
+          if (mappedRows.length > 0) {
+            const byId = new Map(prev.customers.map((c) => [c.id, c]));
+            let customersChanged = false;
+            mappedRows.forEach((mapped) => {
+              const existing = byId.get(mapped.id);
+              if (!existing) {
+                byId.set(mapped.id, mapped);
+                customersChanged = true;
+              } else if (
+                existing.userId !== mapped.userId ||
+                existing.points !== mapped.points ||
+                existing.cafeId !== mapped.cafeId
+              ) {
+                byId.set(mapped.id, {
+                  ...existing,
+                  ...mapped,
+                  userId: mapped.userId || existing.userId,
+                });
+                customersChanged = true;
+              }
+            });
+            if (customersChanged) {
+              nextCustomers = Array.from(byId.values());
+              changed = true;
+            }
+          }
+
+          return changed
+            ? {...prev, merchants: nextMerchants, customers: nextCustomers}
+            : prev;
+        });
+      } finally {
+        if (!cancelled) setCustomerMembershipsLoading(false);
+      }
+    };
+
+    void syncCustomerHub();
+    return () => {
+      cancelled = true;
+    };
+  }, [customerAuthProfile, supabaseConnection.status]);
+
+  const finalizeQrJoin = useCallback(
+    async (targetMerchant: Merchant) => {
+      setIsJoiningFromQr(true);
+      setRouteRaw('customer');
+      try {
+        const alreadyHadRecord = Boolean(getCustomerRecordForCafe(targetMerchant.id));
+        const ensured = await ensureCustomerRecordForCafe(targetMerchant.id);
+
+        setSelectedCustomerCafeId(targetMerchant.id);
+        clearQrCafeIdFromUrl();
+        setPendingQrCafeId(null);
+        setPendingQrBranchId(null);
+        setPendingQrBranchName(null);
+
+        if (ensured) {
+          setToast({
+            id: Date.now(),
+            title: alreadyHadRecord
+              ? `مرحباً بعودتك إلى ${targetMerchant.name}`
+              : `تم تفعيل بطاقة عضويتك في ${targetMerchant.name}`,
+            detail: alreadyHadRecord
+              ? 'تم فتح محفظتك الخاصة بهذا النشاط بنجاح'
+              : 'أضيفت البطاقة تلقائياً إلى قائمة أنشطتك التجارية',
+            tone: 'success',
+          });
+        }
+      } catch (err) {
+        console.error('[WAFR QR] Auto-join failed:', err);
+        setPendingQrCafeId(null);
+        setPendingQrBranchId(null);
+        setPendingQrBranchName(null);
+        clearQrCafeIdFromUrl();
+      } finally {
+        setIsJoiningFromQr(false);
+      }
+    },
+    [ensureCustomerRecordForCafe, getCustomerRecordForCafe]
+  );
+
+  // Rule 4: Log customer confirmation click on cross-branch/GPS QR warning and continue
+  const confirmPendingQrMismatch = useCallback(async () => {
+    const pending = pendingQrConfirm;
+    if (!pending) return;
+
+    const alert: QrMismatchAlert = {
+      id: `qra-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      merchantId: pending.merchant.id,
+      merchantName: pending.merchant.name,
+      originalBranchName: pending.originalBranchName,
+      scannedBranchParam: pending.scannedBranchParam,
+      customerId: customerAuthProfile?.id,
+      customerName: customerAuthProfile?.fullName || undefined,
+      customerPhone: customerAuthProfile?.phone || undefined,
+      reason: pending.reason,
+      distanceMeters: pending.distanceMeters,
+      latitude: pending.latitude,
+      longitude: pending.longitude,
+      createdAt: new Date().toISOString(),
+    };
+
+    setQrAlerts((prev) => [alert, ...prev.filter((a) => a.id !== alert.id)].slice(0, 200));
+    void insertQrAlertDb(alert);
+
+    setPendingQrConfirm(null);
+    await finalizeQrJoin(pending.merchant);
+  }, [customerAuthProfile, finalizeQrJoin, pendingQrConfirm]);
+
+  const cancelPendingQrMismatch = useCallback(() => {
+    setPendingQrConfirm(null);
+    setPendingQrCafeId(null);
+    setPendingQrBranchId(null);
+    setPendingQrBranchName(null);
+    clearQrCafeIdFromUrl();
+    setRouteRaw('customer');
+  }, []);
+
+  // Cashier QR deep-link flow (?cafe=...&branch=...&branchName=...): verify branch/GPS before auto-joining
+  useEffect(() => {
+    if (!pendingQrCafeId) return;
+    if (authLoading || supabaseConnection.status === 'checking') return;
+    if (!customerAuthProfile) {
+      if (route !== 'customer') setRouteRaw('customer');
+      return;
+    }
+    if (state.merchants.length === 0 && !cafesEmpty) return;
+
+    const runKey = `${customerAuthProfile.id}:${pendingQrCafeId}:${pendingQrBranchId || ''}:${pendingQrBranchName || ''}`;
+    if (processedQrKeyRef.current === runKey) return;
+    processedQrKeyRef.current = runKey;
+
+    const targetMerchant = state.merchants.find((m) => m.id === pendingQrCafeId);
+    if (!targetMerchant) {
+      setToast({
+        id: Date.now(),
+        title: 'لم يتم العثور على هذا النشاط التجاري',
+        detail: 'تحقق من رمز المسح أو اختر نشاطاً من القائمة.',
+        tone: 'warning',
+      });
+      clearQrCafeIdFromUrl();
+      setPendingQrCafeId(null);
+      setPendingQrBranchId(null);
+      setPendingQrBranchName(null);
+      setRouteRaw('customer');
+      return;
+    }
+
+    let cancelled = false;
+    const evaluateAndJoin = async () => {
+      const storedBranches = readCafeBranchesLocal(targetMerchant.id);
+      const primaryBranch = storedBranches[0];
+      const originalBranchName =
+        primaryBranch?.name ||
+        (targetMerchant.city ? `فرع ${targetMerchant.city}` : targetMerchant.name);
+
+      // Rule 3A: Different branch parameter (ID or name) in QR link
+      if (pendingQrBranchId || pendingQrBranchName) {
+        const idLower = (pendingQrBranchId || '').trim().toLowerCase();
+        const nameLower = (pendingQrBranchName || '').trim().toLowerCase();
+        const primaryIdLower = (primaryBranch?.id || '').trim().toLowerCase();
+        const primaryNameLower = (primaryBranch?.name || '').trim().toLowerCase();
+        const originalLabelLower = originalBranchName.trim().toLowerCase();
+
+        const idMatchesPrimary =
+          !idLower ||
+          idLower === primaryIdLower ||
+          idLower === primaryNameLower ||
+          idLower === originalLabelLower;
+        const nameMatchesPrimary =
+          !nameLower || nameLower === primaryNameLower || nameLower === originalLabelLower;
+
+        if (!idMatchesPrimary || !nameMatchesPrimary) {
+          if (!cancelled) {
+            setPendingQrConfirm({
+              merchant: targetMerchant,
+              originalBranchName,
+              scannedBranchParam: pendingQrBranchName || pendingQrBranchId || undefined,
+              reason: 'different_branch',
+            });
+          }
+          return;
+        }
+      }
+
+      // Rule 3B: Customer is outside the registered branch GPS geofence
+      if (targetMerchant.gpsLockEnabled) {
+        const geoCheck = await verifyBranchGeofence(targetMerchant);
+        if (cancelled) return;
+        if (!geoCheck.ok && geoCheck.reason === 'outside') {
+          setPendingQrConfirm({
+            merchant: targetMerchant,
+            originalBranchName,
+            scannedBranchParam: pendingQrBranchName || pendingQrBranchId || undefined,
+            reason: 'outside_gps',
+            distanceMeters: geoCheck.distanceMeters,
+            latitude: geoCheck.latitude,
+            longitude: geoCheck.longitude,
+          });
+          return;
+        }
+      }
+
+      if (!cancelled) {
+        await finalizeQrJoin(targetMerchant);
+      }
+    };
+
+    void evaluateAndJoin();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authLoading,
+    cafesEmpty,
+    customerAuthProfile,
+    finalizeQrJoin,
+    pendingQrBranchId,
+    pendingQrBranchName,
+    pendingQrCafeId,
+    route,
+    state.merchants,
+    supabaseConnection.status,
+  ]);
+
+  // Scoped activeCustomer: when a customer is signed in and has a selected business, always reflect THAT business only!
+  const scopedCafeCustomer =
+    customerAuthProfile && selectedCustomerCafeId
+      ? getCustomerRecordForCafe(selectedCustomerCafeId)
+      : null;
+
+  const activeCustomer: CustomerProfile = customerAuthProfile
+    ? scopedCafeCustomer ?? {
+        id: `virtual-${customerAuthProfile.id}-${selectedCustomerCafeId || 'hub'}`,
+        cafeId: selectedCustomerCafeId || undefined,
+        name: customerAuthProfile.fullName,
+        phone: customerAuthProfile.phone,
+        email: customerAuthProfile.isPhoneAliasEmail ? '' : customerAuthProfile.email,
+        memberCode: `WFR-${(customerAuthProfile.phone || customerAuthProfile.id).slice(-4).toUpperCase()}`,
+        tier: 'فضي',
+        points: 0,
+        lifetimePoints: 0,
+        totalVisits: 0,
+        totalSavedIqd: 0,
+        joinedAt: new Date().toISOString().slice(0, 10),
+        favoriteBranch:
+          (selectedCustomerCafeId &&
+            state.merchants.find((m) => m.id === selectedCustomerCafeId)?.name) ||
+          'حساب وفر الموحّد',
+        birthdayClaimedYears: {},
+      }
+    : (state.customers.find((c) => c.id === state.activeCustomerId) ?? state.customers[0]);
+
+  const setActiveCustomerId = useCallback((id: string) => {
+    setState((prev) => ({...prev, activeCustomerId: id}));
+  }, []);
+
+  const addCustomer = useCallback(
+    async (input: {cafeId: string; fullName: string; phone: string; birthDate?: string}) => {
+      const fullName = input.fullName.trim();
+      const normalizedPhone = input.phone.replace(/\s+/g, '').trim();
+      const birthDate = input.birthDate?.trim() || undefined;
+      const cafe = state.merchants.find((m) => m.id === input.cafeId) ?? state.merchants[0];
+
+      if (!fullName) {
+        return {ok: false, message: 'يرجى إدخال الاسم الكامل للزبون.'};
+      }
+      if (!/^07[0-9]{9}$/.test(normalizedPhone)) {
+        return {
+          ok: false,
+          message: 'يرجى إدخال رقم هاتف عراقي صحيح مكون من 11 رقماً يبدأ بـ 07 (مثال: 07701234567).',
+        };
+      }
+      if (!cafe) {
+        return {ok: false, message: 'يرجى اختيار أو إنشاء نشاط تجاري نشط أولاً.'};
+      }
+
+      if (supabaseConnection.status === 'connected') {
+        const res = await insertCustomerDb({
+          cafe_id: cafe.id,
+          full_name: fullName,
+          phone: normalizedPhone,
+          birth_date: birthDate || null,
+          points_balance: 0,
+        });
+
+        if (res.duplicate) {
+          const msg = `رقم الهاتف (${normalizedPhone}) مسجّل مسبقاً لدى ${cafe.name}.`;
+          notify('رقم هاتف مكرر', msg, 'warning');
+          return {ok: false, duplicate: true, message: msg};
+        }
+
+        if (res.error || !res.data) {
+          const msg = 'تعذر حفظ الزبون حالياً، يرجى المحاولة مرة أخرى.';
+          notify('تعذر حفظ الزبون', msg, 'warning');
+          return {ok: false, message: msg};
+        }
+
+        const mapped = mapDbCustomerToProfile(res.data);
+        const createdCustomer: CustomerProfile = {
+          ...mapped,
+          cafeId: cafe.id,
+          name: fullName,
+          phone: normalizedPhone,
+          favoriteBranch: cafe.name,
+        };
+
+        setState((prev) => ({
+          ...prev,
+          customers: [createdCustomer, ...prev.customers],
+          activeCustomerId: createdCustomer.id,
+        }));
+
+        notify(
+          `تمت إضافة الزبون ${createdCustomer.name} بنجاح ✅`,
+          'تم حفظه واختياره تلقائياً في المحفظة',
+          'success'
+        );
+        return {ok: true, message: 'تمت إضافة الزبون وحفظه بنجاح.', customer: createdCustomer};
+      }
+
+      // Preview-memory fallback when Supabase table permissions are pending
+      const localDuplicate = state.customers.some(
+        (c) => c.phone.replace(/\s+/g, '') === normalizedPhone
+      );
+      if (localDuplicate) {
+        const msg = `رقم الهاتف (${normalizedPhone}) مسجّل مسبقاً في هذا النشاط التجاري.`;
+        notify('رقم هاتف مكرر', msg, 'warning');
+        return {ok: false, duplicate: true, message: msg};
+      }
+
+      let birthDay: number | undefined;
+      let birthMonth: number | undefined;
+      if (birthDate) {
+        const parts = birthDate.split('-');
+        if (parts.length === 3) {
+          birthMonth = Number(parts[1]);
+          birthDay = Number(parts[2]);
+        }
+      }
+
+      const localCustomer: CustomerProfile = {
+        id: `cus-${Date.now()}`,
+        name: fullName,
+        phone: normalizedPhone,
+        email: '',
+        memberCode: `WFR-${Math.floor(1000 + Math.random() * 8999)}`,
+        tier: 'فضي',
+        points: 0,
+        lifetimePoints: 0,
+        totalVisits: 0,
+        totalSavedIqd: 0,
+        joinedAt: nowDateAndTime().date,
+        favoriteBranch: cafe.name,
+        birthDay,
+        birthMonth,
+        birthDateLocked: Boolean(birthDate),
+        birthdayClaimedYears: {},
+      };
+
+      setState((prev) => ({
+        ...prev,
+        customers: [localCustomer, ...prev.customers],
+        activeCustomerId: localCustomer.id,
+      }));
+
+      notify(
+        `تمت إضافة الزبون ${localCustomer.name} في المعاينة`,
+        'تم اختياره تلقائياً في المحفظة (المزامنة الحية تنتظر صلاحيات Supabase)',
+        'info'
+      );
+      return {ok: true, message: 'تمت إضافة الزبون واختياره تلقائياً.', customer: localCustomer};
+    },
+    [notify, state.customers, state.merchants, supabaseConnection.status]
+  );
+
+  const grantPurchasePoints = useCallback(
+    (params: {
+      customerId: string;
+      merchantId: string;
+      amountIqd: number;
+      branch: string;
+      employeeName: string;
+      note?: string;
+      includeStamp?: boolean;
+    }) => {
+      // Rule 1: Owner account is read & analytics only
+      if (authUserProfile?.role === 'owner') {
+        notify(OWNER_READONLY_MESSAGE, undefined, 'warning');
+        return null;
+      }
+      const customer = state.customers.find((c) => c.id === params.customerId);
+      const merchant = state.merchants.find((m) => m.id === params.merchantId);
+      if (!customer || !merchant || params.amountIqd <= 0) return null;
+      // Strict isolation: never credit points to a membership card belonging to another business
+      if (customer.cafeId && customer.cafeId !== params.merchantId) {
+        notify('لا يمكن إضافة نقاط لبطاقة تابعة لنشاط تجاري آخر', undefined, 'warning');
+        return null;
+      }
+
+      // Fixed WAFR reward formula controlled exclusively by Super Admin's rewardRatePercent:
+      // reward IQD = amountIqd * (rate / 100), 1 point = 10 د.ع => points = amountIqd * rate / 1000
+      const pointsEarned = calculatePointsFromBill(params.amountIqd, merchant.rewardRatePercent);
+      const {date, time} = nowDateAndTime();
+      const reference = makeReference();
+
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference,
+        date,
+        time,
+        customerId: customer.id,
+        customerName: customer.name,
+        merchantId: merchant.id,
+        merchantName: merchant.name,
+        branch: params.branch,
+        employeeName: params.employeeName,
+        type: 'كسب نقاط',
+        amountIqd: params.amountIqd,
+        pointsDelta: pointsEarned,
+        stampsDelta: params.includeStamp ? 1 : undefined,
+        note:
+          params.note?.trim() ||
+          `طلب مسجّل بنسبة مكافأة مثبتة ${merchant.rewardRatePercent}%`,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) =>
+          c.id === customer.id
+            ? {
+                ...c,
+                points: c.points + pointsEarned,
+                lifetimePoints: c.lifetimePoints + pointsEarned,
+                totalVisits: c.totalVisits + 1,
+                totalSavedIqd: c.totalSavedIqd + pointsEarned * POINT_VALUE_IQD,
+              }
+            : c
+        ),
+        stampCards: params.includeStamp
+          ? prev.stampCards.map((card) =>
+              card.merchantId === merchant.id && card.currentStamps < card.totalStamps
+                ? {...card, currentStamps: card.currentStamps + 1, lastVisit: date}
+                : card
+            )
+          : prev.stampCards,
+        transactions: [newTx, ...prev.transactions],
+      }));
+
+      if (supabaseConnection.status === 'connected') {
+        void updateCustomerDb(
+          customer.id,
+          {
+            points_balance: customer.points + pointsEarned,
+            last_visit_at: new Date().toISOString(),
+          },
+          merchant.id
+        );
+        void insertTransactionDb({
+          cafe_id: merchant.id,
+          customer_id: customer.id,
+          type: 'كسب نقاط',
+          points_delta: pointsEarned,
+          amount_iqd: params.amountIqd,
+          note: newTx.note,
+        });
+      }
+
+      notify(
+        `عاشت إيدك! تمت إضافة ${pointsEarned.toLocaleString('en-US')} نقطة لـ ${customer.name}`,
+        `رقم المرجع: ${reference}`,
+        'success'
+      );
+      return {pointsEarned, reference};
+    },
+    [authUserProfile?.role, notify, state.customers, state.merchants, supabaseConnection.status]
+  );
+
+  const addStampToCard = useCallback(
+    (cardId: string, employeeName = 'محمد طارق') => {
+      // Rule 1: Owner account is read & analytics only
+      if (!customerAuthProfile && authUserProfile?.role === 'owner') {
+        notify(OWNER_READONLY_MESSAGE, undefined, 'warning');
+        return false;
+      }
+      const card = state.stampCards.find((s) => s.id === cardId);
+      if (!card) return false;
+      if (card.currentStamps >= card.totalStamps) {
+        notify('البطاقة مكتملة ومبروك عليك!', 'تكدر تصدر قسيمة المكافأة المجانية هسة', 'info');
+        return false;
+      }
+
+      const targetCustomer = getCustomerRecordForCafe(card.merchantId) ?? activeCustomer;
+      const {date, time} = nowDateAndTime();
+      const reference = makeReference();
+      const nextCount = card.currentStamps + 1;
+
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference,
+        date,
+        time,
+        customerId: targetCustomer.id,
+        customerName: targetCustomer.name,
+        merchantId: card.merchantId,
+        merchantName: card.merchantName,
+        branch: card.merchantName,
+        employeeName,
+        type: 'ختم جديد',
+        pointsDelta: 25,
+        stampsDelta: 1,
+        note: `إضافة ختم (${nextCount}/${card.totalStamps}) - ${card.title}`,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        stampCards: prev.stampCards.map((s) =>
+          s.id === cardId ? {...s, currentStamps: nextCount, lastVisit: date} : s
+        ),
+        customers: prev.customers.map((c) =>
+          c.id === targetCustomer.id && (!c.cafeId || c.cafeId === card.merchantId)
+            ? {
+                ...c,
+                points: c.points + 25,
+                lifetimePoints: c.lifetimePoints + 25,
+                totalVisits: c.totalVisits + 1,
+              }
+            : c
+        ),
+        transactions: [newTx, ...prev.transactions],
+      }));
+
+      if (nextCount >= card.totalStamps) {
+        notify(`ألف مبروك! اكتملت بطاقة ${card.merchantName}`, `هديتك جاهزة: ${card.rewardLabel}`, 'success');
+      } else {
+        notify(`انضاف ختم جديد لحسابك`, `${nextCount} من ${card.totalStamps} في ${card.merchantName}`, 'success');
+      }
+      return true;
+    },
+    [
+      activeCustomer,
+      authUserProfile?.role,
+      customerAuthProfile,
+      getCustomerRecordForCafe,
+      notify,
+      state.stampCards,
+    ]
+  );
+
+  const claimStampCardReward = useCallback(
+    async (cardId: string) => {
+      const card = state.stampCards.find((s) => s.id === cardId);
+      if (!card || card.currentStamps < card.totalStamps) {
+        notify('البطاقة بعد ما كملت', 'كمّل جميع الأختام حتى تحصل المكافأة المجانية', 'warning');
+        return null;
+      }
+      const merchant = state.merchants.find((m) => m.id === card.merchantId);
+      const code = makeVoucherCode(merchant?.shortCode || 'WFR');
+      const {date, time} = nowDateAndTime();
+      const issuedAtIso = new Date().toISOString();
+      const expiryDate = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+
+      const resolvedTitle = merchant?.rewardTitle || card.rewardLabel;
+      const resolvedImage =
+        merchant?.rewardImageUrl ?? getPresetImageForRewardTitle(resolvedTitle);
+      const txNote = `إصدار قسيمة إتمام بطاقة الأختام: ${resolvedTitle} (${code})`;
+
+      const cafeCustomer = customerAuthProfile
+        ? await ensureCustomerRecordForCafe(card.merchantId)
+        : getCustomerRecordForCafe(card.merchantId) ?? activeCustomer;
+
+      if (!cafeCustomer) {
+        notify('تعذر إصدار القسيمة', 'يرجى تسجيل الدخول أو اختيار النشاط التجاري أولاً.', 'warning');
+        return null;
+      }
+
+      let voucherId = `vch-${Date.now()}`;
+      let resolvedCafeId = card.merchantId;
+      let resolvedCustomerId = cafeCustomer.id;
+      if (supabaseConnection.status === 'connected') {
+        const cafeUuid = isValidUuid(merchant?.id || card.merchantId)
+          ? (merchant?.id || card.merchantId).trim()
+          : null;
+        const customerUuid = isValidUuid(cafeCustomer.id) ? cafeCustomer.id.trim() : null;
+
+        if (!cafeUuid) {
+          notify(
+            'لا يوجد نشاط تجاري مسجّل حالياً',
+            'يرجى إنشاء أو اختيار نشاط تجاري أولاً.',
+            'warning'
+          );
+          return null;
+        }
+        if (!customerUuid) {
+          notify(
+            'تعذر إصدار القسيمة لهذا النشاط',
+            'يرجى الانضمام إلى هذا النشاط التجاري أولاً.',
+            'warning'
+          );
+          return null;
+        }
+        resolvedCafeId = cafeUuid;
+        resolvedCustomerId = customerUuid;
+
+        const vRes = await insertVoucherDb({
+          cafe_id: resolvedCafeId,
+          customer_id: resolvedCustomerId,
+          voucher_code: code,
+          reward_name: resolvedTitle,
+          reward_image_url: resolvedImage || null,
+          voucher_type: 'stamp',
+          status: 'pending',
+          issued_at: issuedAtIso,
+          redeemed_at: null,
+        });
+
+        if (vRes.error || !vRes.data) {
+          console.error('[WAFR] claimStampCardReward voucher insert failed:', vRes.error);
+          notify(
+            'فشل إصدار القسيمة',
+            'تعذر حفظ القسيمة حالياً، يرجى المحاولة مرة أخرى.',
+            'warning'
+          );
+          return null;
+        }
+        voucherId = String(vRes.data.id);
+
+        const txRes = await insertTransactionDb({
+          cafe_id: resolvedCafeId,
+          customer_id: resolvedCustomerId,
+          type: 'استبدال مكافأة',
+          points_delta: 0,
+          note: txNote,
+        });
+        if (txRes.error) {
+          console.error('[WAFR] claimStampCardReward tx insert failed:', txRes.error);
+        }
+      }
+
+      const newVoucher: ActiveVoucher = {
+        id: voucherId,
+        rewardId: card.id,
+        merchantId: resolvedCafeId,
+        customerId: resolvedCustomerId,
+        title: resolvedTitle,
+        merchantName: card.merchantName,
+        imageUrl: resolvedImage,
+        code,
+        qrPayload: `WAFR|STAMP|${code}|${merchant?.shortCode || 'WFR'}|FREE`,
+        pointsUsed: 0,
+        createdAt: `${date} ${time}`,
+        expiresAt: expiryDate,
+        status: 'جاهز للاستخدام',
+      };
+
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference: makeReference(),
+        date,
+        time,
+        customerId: resolvedCustomerId,
+        customerName: cafeCustomer.name,
+        merchantId: resolvedCafeId,
+        merchantName: card.merchantName,
+        branch: card.merchantName,
+        employeeName: 'خدمة ذاتية',
+        type: 'استبدال مكافأة',
+        pointsDelta: 0,
+        stampsDelta: -card.totalStamps,
+        note: txNote,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        stampCards: prev.stampCards.map((s) =>
+          s.id === cardId ? {...s, currentStamps: 0, lastVisit: date} : s
+        ),
+        vouchers: [newVoucher, ...prev.vouchers],
+        transactions: [newTx, ...prev.transactions],
+      }));
+
+      notify('بالعافية! تم إصدار قسيمتك المجانية', `رمز القسيمة: ${code}`, 'success');
+      return newVoucher;
+    },
+    [
+      activeCustomer,
+      customerAuthProfile,
+      ensureCustomerRecordForCafe,
+      getCustomerRecordForCafe,
+      notify,
+      state.merchants,
+      state.stampCards,
+      supabaseConnection.status,
+    ]
+  );
+
+  const redeemReward = useCallback(
+    async (rewardId: string, expectedCafeId?: string) => {
+      const reward = state.rewards.find((r) => r.id === rewardId);
+      if (!reward) return null;
+      if (expectedCafeId && reward.merchantId !== expectedCafeId) {
+        notify(
+          'عملية غير مسموحة',
+          'لا يمكن استخدام نقاط نشاط تجاري لاستبدال مكافأة في نشاط تجاري آخر.',
+          'warning'
+        );
+        return null;
+      }
+      if (reward.isActive === false) {
+        notify('هذه المكافأة موقوفة حالياً', undefined, 'warning');
+        return null;
+      }
+
+      const merchant = state.merchants.find((m) => m.id === reward.merchantId);
+      const mode: RewardMode = reward.rewardMode || 'points';
+      const pointsToDeduct = mode === 'points' ? Math.max(0, reward.pointsCost) : 0;
+
+      // STRICT per-business isolation: ONLY read points from the customer record belonging to reward.merchantId!
+      const strictCafeCustomer = getCustomerRecordForCafe(reward.merchantId);
+      const cafePointsBalance = strictCafeCustomer?.points ?? 0;
+
+      if (mode === 'points' && cafePointsBalance < pointsToDeduct) {
+        notify(
+          `رصيدك في ${merchant?.name || reward.merchantName} غير كافٍ`,
+          `تحتاج ${(pointsToDeduct - cafePointsBalance).toLocaleString('en-US')} نقطة إضافية داخل هذا النشاط فقط.`,
+          'warning'
+        );
+        return null;
+      }
+
+      const matchingCard =
+        mode === 'voucher' && reward.stampsCost && reward.stampsCost > 0
+          ? state.stampCards.find((card) => card.merchantId === reward.merchantId)
+          : undefined;
+
+      if (matchingCard && reward.stampsCost && matchingCard.currentStamps < reward.stampsCost) {
+        notify(
+          'عدد الأختام غير كافٍ حالياً',
+          `تحتاج ${reward.stampsCost - matchingCard.currentStamps} أختام إضافية لاستلام ${reward.title}`,
+          'warning'
+        );
+        return null;
+      }
+
+      // For 0-point voucher/stamp rewards, ensure a customer record exists strictly inside this cafe_id
+      const cafeCustomer =
+        strictCafeCustomer ??
+        (customerAuthProfile
+          ? await ensureCustomerRecordForCafe(reward.merchantId)
+          : null);
+
+      if (!cafeCustomer) {
+        notify(
+          `رصيدك في ${merchant?.name || reward.merchantName} غير كافٍ`,
+          'لا يمكن استخدام نقاط من نشاط تجاري آخر داخل هذا النشاط.',
+          'warning'
+        );
+        return null;
+      }
+
+      const code = makeVoucherCode(merchant?.shortCode || 'WFR');
+      const {date, time} = nowDateAndTime();
+      const issuedAtIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + reward.validDays * 86400000).toISOString().slice(0, 10);
+      const resolvedImage = reward.imageUrl ?? merchant?.rewardImageUrl;
+      const txNote =
+        mode === 'voucher'
+          ? `استبدال مكافأة قسيمة/أختام: ${reward.title}${reward.voucherLabel ? ` (${reward.voucherLabel})` : ''} (${code})`
+          : `استبدال مكافأة مقابل نقاط: ${reward.title} (${pointsToDeduct} نقطة) - ${code}`;
+
+      let voucherId = `vch-${Date.now()}`;
+      let resolvedCafeId = reward.merchantId;
+      let resolvedCustomerId = cafeCustomer.id;
+      let resolvedMerchantName = merchant?.name || reward.merchantName;
+      if (supabaseConnection.status === 'connected') {
+        const cafeUuid = isValidUuid(merchant?.id || reward.merchantId)
+          ? (merchant?.id || reward.merchantId).trim()
+          : null;
+        const customerUuid = isValidUuid(cafeCustomer.id) ? cafeCustomer.id.trim() : null;
+
+        if (!cafeUuid) {
+          notify(
+            'لا يوجد نشاط تجاري مسجّل حالياً',
+            'يرجى اختيار نشاط تجاري صالح أولاً.',
+            'warning'
+          );
+          return null;
+        }
+        if (!customerUuid) {
+          notify(
+            'تعذر إصدار القسيمة لهذا النشاط',
+            'يرجى الانضمام إلى هذا النشاط التجاري أولاً.',
+            'warning'
+          );
+          return null;
+        }
+
+        resolvedCafeId = cafeUuid;
+        resolvedCustomerId = customerUuid;
+        resolvedMerchantName =
+          state.merchants.find((m) => m.id === cafeUuid)?.name || resolvedMerchantName;
+
+        const vRes = await insertVoucherDb({
+          cafe_id: resolvedCafeId,
+          customer_id: resolvedCustomerId,
+          voucher_code: code,
+          reward_name: reward.title,
+          reward_image_url: resolvedImage || null,
+          voucher_type: mode === 'voucher' ? 'stamp' : 'points',
+          status: 'pending',
+          issued_at: issuedAtIso,
+          redeemed_at: null,
+        });
+
+        if (vRes.error || !vRes.data) {
+          console.error('[WAFR] redeemReward voucher insert failed:', vRes.error);
+          notify(
+            'فشل إصدار القسيمة',
+            'تعذر حفظ القسيمة حالياً، يرجى المحاولة مرة أخرى.',
+            'warning'
+          );
+          return null;
+        }
+        voucherId = String(vRes.data.id);
+
+        const updateOps: Array<Promise<unknown>> = [
+          insertTransactionDb({
+            cafe_id: resolvedCafeId,
+            customer_id: resolvedCustomerId,
+            type: 'استبدال مكافأة',
+            points_delta: -pointsToDeduct,
+            note: txNote,
+          }),
+        ];
+        if (pointsToDeduct > 0) {
+          updateOps.push(
+            updateCustomerDb(
+              resolvedCustomerId,
+              {
+                points_balance: Math.max(0, cafeCustomer.points - pointsToDeduct),
+                last_visit_at: issuedAtIso,
+              },
+              resolvedCafeId
+            )
+          );
+        }
+        await Promise.all(updateOps);
+      }
+
+      const newVoucher: ActiveVoucher = {
+        id: voucherId,
+        rewardId: reward.id,
+        merchantId: resolvedCafeId,
+        customerId: resolvedCustomerId,
+        title: reward.title,
+        merchantName: resolvedMerchantName,
+        imageUrl: resolvedImage,
+        code,
+        qrPayload: `WAFR|${mode === 'voucher' ? 'VOUCHER' : 'POINTS'}|${code}|${merchant?.shortCode || 'WFR'}|${pointsToDeduct}`,
+        pointsUsed: pointsToDeduct,
+        createdAt: `${date} ${time}`,
+        expiresAt,
+        status: 'جاهز للاستخدام',
+      };
+
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference: makeReference(),
+        date,
+        time,
+        customerId: resolvedCustomerId,
+        customerName: cafeCustomer.name,
+        merchantId: resolvedCafeId,
+        merchantName: resolvedMerchantName,
+        branch: resolvedMerchantName,
+        employeeName: 'استبدال فوري',
+        type: 'استبدال مكافأة',
+        pointsDelta: -pointsToDeduct,
+        note: txNote,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) =>
+          c.id === resolvedCustomerId && (!c.cafeId || c.cafeId === resolvedCafeId)
+            ? {
+                ...c,
+                points: Math.max(0, c.points - pointsToDeduct),
+                totalSavedIqd: c.totalSavedIqd + reward.valueIqd,
+              }
+            : c
+        ),
+        stampCards:
+          matchingCard && reward.stampsCost
+            ? prev.stampCards.map((card) =>
+                card.id === matchingCard.id
+                  ? {
+                      ...card,
+                      currentStamps: Math.max(0, card.currentStamps - (reward.stampsCost || 0)),
+                    }
+                  : card
+              )
+            : prev.stampCards,
+        rewards: prev.rewards.map((r) =>
+          r.id === reward.id ? {...r, stockLeft: Math.max(0, r.stockLeft - 1)} : r
+        ),
+        vouchers: [newVoucher, ...prev.vouchers],
+        transactions: [newTx, ...prev.transactions],
+      }));
+
+      notify('بالعافية! تم استبدال المكافأة بنجاح', `أظهر رمز القسيمة ${code} للكاشير`, 'success');
+      return newVoucher;
+    },
+    [
+      customerAuthProfile,
+      ensureCustomerRecordForCafe,
+      getCustomerRecordForCafe,
+      notify,
+      state.merchants,
+      state.rewards,
+      state.stampCards,
+      supabaseConnection.status,
+    ]
+  );
+
+  const redeemMerchantPointsVoucher = useCallback(
+    async (merchantId: string) => {
+      const merchant = state.merchants.find((m) => m.id === merchantId);
+      if (!merchant) return null;
+
+      // STRICT per-business isolation: ONLY check balance inside merchantId!
+      const cafeCustomer = getCustomerRecordForCafe(merchantId);
+      const cafePointsBalance = cafeCustomer?.points ?? 0;
+
+      if (!cafeCustomer || cafePointsBalance < VOUCHER_TARGET_POINTS) {
+        notify(
+          `رصيدك في ${merchant.name} غير كافٍ`,
+          `تحتاج ${(VOUCHER_TARGET_POINTS - cafePointsBalance).toLocaleString('en-US')} نقطة إضافية داخل ${merchant.name} فقط.`,
+          'warning'
+        );
+        return null;
+      }
+
+      const code = makeVoucherCode(merchant.shortCode || 'WFR');
+      const {date, time} = nowDateAndTime();
+      const issuedAtIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+      const txNote = `إصدار قسيمة ${merchant.rewardTitle} (${VOUCHER_TARGET_POINTS} نقطة) - ${code}`;
+
+      let voucherId = `vch-${Date.now()}`;
+      let resolvedCafeId = merchant.id;
+      let resolvedCustomerId = cafeCustomer.id;
+      if (supabaseConnection.status === 'connected') {
+        const cafeUuid = isValidUuid(merchant.id) ? merchant.id.trim() : null;
+        const customerUuid = isValidUuid(cafeCustomer.id) ? cafeCustomer.id.trim() : null;
+
+        if (!cafeUuid) {
+          notify(
+            'لا يوجد نشاط تجاري مسجّل حالياً',
+            'يرجى اختيار نشاط تجاري صالح أولاً.',
+            'warning'
+          );
+          return null;
+        }
+        if (!customerUuid) {
+          notify(
+            'تعذر إصدار القسيمة لهذا النشاط',
+            'يرجى التأكد من تفعيل بطاقتك في هذا النشاط أولاً.',
+            'warning'
+          );
+          return null;
+        }
+        resolvedCafeId = cafeUuid;
+        resolvedCustomerId = customerUuid;
+
+        const vRes = await insertVoucherDb({
+          cafe_id: resolvedCafeId,
+          customer_id: resolvedCustomerId,
+          voucher_code: code,
+          reward_name: merchant.rewardTitle,
+          reward_image_url: merchant.rewardImageUrl || null,
+          voucher_type: 'points',
+          status: 'pending',
+          issued_at: issuedAtIso,
+          redeemed_at: null,
+        });
+
+        if (vRes.error || !vRes.data) {
+          console.error('[WAFR] redeemMerchantPointsVoucher failed:', vRes.error);
+          notify(
+            'فشل إصدار القسيمة',
+            'تعذر حفظ القسيمة حالياً، يرجى المحاولة مرة أخرى.',
+            'warning'
+          );
+          return null;
+        }
+        voucherId = String(vRes.data.id);
+
+        const [cusRes, txRes] = await Promise.all([
+          updateCustomerDb(
+            resolvedCustomerId,
+            {
+              points_balance: Math.max(0, cafeCustomer.points - VOUCHER_TARGET_POINTS),
+              last_visit_at: issuedAtIso,
+            },
+            resolvedCafeId
+          ),
+          insertTransactionDb({
+            cafe_id: resolvedCafeId,
+            customer_id: resolvedCustomerId,
+            type: 'استبدال مكافأة',
+            points_delta: -VOUCHER_TARGET_POINTS,
+            note: txNote,
+          }),
+        ]);
+        if (cusRes.error) {
+          console.error('[WAFR] redeemMerchantPointsVoucher balance update failed:', cusRes.error);
+        }
+        if (txRes.error) {
+          console.error('[WAFR] redeemMerchantPointsVoucher tx insert failed:', txRes.error);
+        }
+      }
+
+      const newVoucher: ActiveVoucher = {
+        id: voucherId,
+        rewardId: `goal-${resolvedCafeId}`,
+        merchantId: resolvedCafeId,
+        customerId: resolvedCustomerId,
+        title: merchant.rewardTitle,
+        merchantName: merchant.name,
+        imageUrl: merchant.rewardImageUrl,
+        code,
+        qrPayload: `WAFR|VOUCHER|${code}|${merchant.shortCode || 'WFR'}|${VOUCHER_TARGET_POINTS}`,
+        pointsUsed: VOUCHER_TARGET_POINTS,
+        createdAt: `${date} ${time}`,
+        expiresAt,
+        status: 'جاهز للاستخدام',
+      };
+
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference: makeReference(),
+        date,
+        time,
+        customerId: resolvedCustomerId,
+        customerName: cafeCustomer.name,
+        merchantId: resolvedCafeId,
+        merchantName: merchant.name,
+        branch: merchant.name,
+        employeeName: 'استبدال فوري',
+        type: 'استبدال مكافأة',
+        pointsDelta: -VOUCHER_TARGET_POINTS,
+        note: txNote,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) =>
+          c.id === resolvedCustomerId && (!c.cafeId || c.cafeId === resolvedCafeId)
+            ? {
+                ...c,
+                points: Math.max(0, c.points - VOUCHER_TARGET_POINTS),
+                totalSavedIqd: c.totalSavedIqd + VOUCHER_VALUE_IQD,
+              }
+            : c
+        ),
+        vouchers: [newVoucher, ...prev.vouchers],
+        transactions: [newTx, ...prev.transactions],
+      }));
+
+      notify(
+        `بالعافية! تم إصدار قسيمة: ${merchant.rewardTitle}`,
+        `رمز القسيمة للكاشير: ${code}`,
+        'success'
+      );
+      return newVoucher;
+    },
+    [getCustomerRecordForCafe, notify, state.merchants, supabaseConnection.status]
+  );
+
+  const verifyVoucherCode = useCallback(
+    async (rawCode: string) => {
+      // Rule 1: Owner account is read & analytics only
+      if (authUserProfile?.role === 'owner') {
+        notify(OWNER_READONLY_MESSAGE, undefined, 'warning');
+        return {ok: false, message: OWNER_READONLY_MESSAGE};
+      }
+      const normalized = rawCode.trim().toUpperCase();
+      if (!normalized) {
+        return {ok: false, message: 'الرجاء إدخال رمز القسيمة أو مسحه أولاً'};
+      }
+
+      const localFound = state.vouchers.find((v) => v.code.toUpperCase() === normalized);
+      const {date, time} = nowDateAndTime();
+      const usedAtDisplay = `${date} ${time}`;
+
+      if (supabaseConnection.status === 'connected') {
+        const dbRes = await redeemVoucherDb(normalized);
+
+        if (dbRes.reason === 'error' || dbRes.error) {
+          const msg = `خطأ من Supabase: ${dbRes.error?.message || 'تعذر تحديث حالة القسيمة'}`;
+          notify('فشل صرف القسيمة', msg, 'warning');
+          return {ok: false, message: msg};
+        }
+
+        if (dbRes.reason === 'not_found') {
+          const msg = 'ما لكَينا قسيمة مطابقة لهذا الرمز في قاعدة البيانات';
+          notify('قسيمة غير موجودة', msg, 'warning');
+          return {ok: false, message: msg};
+        }
+
+        if (dbRes.reason === 'already_redeemed') {
+          const usedAt = dbRes.data?.redeemed_at?.slice(0, 16).replace('T', ' ') || '';
+          const msg = `هاي القسيمة مستخدمة مسبقاً${usedAt ? ` بتاريخ ${usedAt}` : ''}`;
+          notify('قسيمة مستخدمة مسبقاً', msg, 'warning');
+          return {ok: false, message: msg};
+        }
+
+        const dbRow = dbRes.data!;
+        const cafeId = dbRow.cafe_id || localFound?.merchantId || state.merchants[0]?.id || '';
+        const customerId = dbRow.customer_id || activeCustomer.id;
+        const rewardName = dbRow.reward_name || localFound?.title || 'مكافأة مجانية';
+        const txNote = `صرف قسيمة ${normalized}: ${rewardName}`;
+
+        const txRes = await insertTransactionDb({
+          cafe_id: cafeId,
+          customer_id: customerId,
+          type: 'استبدال مكافأة',
+          points_delta: 0,
+          note: txNote,
+        });
+
+        if (txRes.error) {
+          notify(
+            'تم صرف القسيمة مع تعذر تسجيل الحركة',
+            txRes.error.message,
+            'warning'
+          );
+        }
+
+        const merchant = state.merchants.find((m) => m.id === cafeId);
+        const customer = state.customers.find((c) => c.id === customerId);
+        const redeemedVoucher: ActiveVoucher = localFound
+          ? {...localFound, status: 'تم الاستخدام', usedAt: usedAtDisplay}
+          : {
+              id: String(dbRow.id),
+              rewardId: String(dbRow.id),
+              merchantId: cafeId,
+              title: rewardName,
+              merchantName: merchant?.name || 'كافيه شريك',
+              imageUrl: dbRow.reward_image_url || merchant?.rewardImageUrl,
+              code: normalized,
+              qrPayload: `WAFR|VOUCHER|${normalized}|${merchant?.shortCode || 'WFR'}`,
+              pointsUsed: 0,
+              createdAt: dbRow.issued_at?.slice(0, 16).replace('T', ' ') || usedAtDisplay,
+              expiresAt: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+              status: 'تم الاستخدام',
+              usedAt: usedAtDisplay,
+            };
+
+        const newTx: LoyaltyTransaction = {
+          id: txRes.data?.id ? String(txRes.data.id) : `tx-${Date.now()}`,
+          reference: makeReference(),
+          date,
+          time,
+          customerId,
+          customerName: customer?.name || activeCustomer.name,
+          merchantId: cafeId,
+          merchantName: merchant?.name || 'كافيه شريك',
+          branch: 'نقطة الكاشير',
+          employeeName: 'التحقق المباشر',
+          type: 'استبدال مكافأة',
+          pointsDelta: 0,
+          note: txNote,
+        };
+
+        setState((prev) => ({
+          ...prev,
+          vouchers: prev.vouchers.some((v) => v.code.toUpperCase() === normalized)
+            ? prev.vouchers.map((v) =>
+                v.code.toUpperCase() === normalized ? redeemedVoucher : v
+              )
+            : [redeemedVoucher, ...prev.vouchers],
+          transactions: [newTx, ...prev.transactions],
+        }));
+
+        notify('تمام! تم التحقق وصرف القسيمة بنجاح', redeemedVoucher.title, 'success');
+        return {
+          ok: true,
+          message: `تم صرف المكافأة للزبون: ${redeemedVoucher.title}`,
+          voucher: redeemedVoucher,
+        };
+      }
+
+      // Preview-memory fallback when Supabase permissions are pending
+      if (!localFound) {
+        return {ok: false, message: 'ما لكَينا قسيمة مطابقة لهذا الرمز'};
+      }
+      if (localFound.status === 'تم الاستخدام') {
+        return {ok: false, message: `هاي القسيمة مستخدمة مسبقاً بتاريخ ${localFound.usedAt || ''}`};
+      }
+
+      const txNote = `صرف قسيمة ${normalized}: ${localFound.title}`;
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference: makeReference(),
+        date,
+        time,
+        customerId: activeCustomer.id,
+        customerName: activeCustomer.name,
+        merchantId: localFound.merchantId || '',
+        merchantName: localFound.merchantName,
+        branch: 'نقطة الكاشير',
+        employeeName: 'معاينة محلية',
+        type: 'استبدال مكافأة',
+        pointsDelta: 0,
+        note: txNote,
+      };
+      const redeemedLocal: ActiveVoucher = {
+        ...localFound,
+        status: 'تم الاستخدام',
+        usedAt: usedAtDisplay,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        vouchers: prev.vouchers.map((v) => (v.id === localFound.id ? redeemedLocal : v)),
+        transactions: [newTx, ...prev.transactions],
+      }));
+      notify('تمام! تم التحقق وصرف القسيمة بنجاح', localFound.title, 'success');
+      return {ok: true, message: `تم صرف المكافأة للزبون: ${localFound.title}`, voucher: redeemedLocal};
+    },
+    [
+      activeCustomer,
+      authUserProfile?.role,
+      notify,
+      state.customers,
+      state.merchants,
+      state.vouchers,
+      supabaseConnection.status,
+    ]
+  );
+
+  const updateMerchantDetails = useCallback(
+    async (
+      merchantId: string,
+      input: {
+        name: string;
+        ownerName: string;
+        ownerPhone: string;
+        city: string;
+        branches: number;
+        branchList?: Array<{id?: string; name: string; cashierName?: string; status?: 'نشط' | 'موقوف'}>;
+      }
+    ): Promise<{ok: boolean; message?: string}> => {
+      if (authUserProfile?.role !== 'admin') {
+        const message = 'هذا الإجراء متاح للمدير العام فقط.';
+        notify(message, undefined, 'warning');
+        return {ok: false, message};
+      }
+
+      const cleanedName = input.name.trim();
+      const cleanedOwnerName = input.ownerName.trim();
+      const normalizedPhone = input.ownerPhone
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[\s\-()]+/g, '')
+        .trim();
+      const cleanedCity = normalizeIraqiGovernorate(input.city);
+      const currentMerchant = state.merchants.find((m) => m.id === merchantId);
+      const branchInputs =
+        input.branchList && input.branchList.length > 0 ? input.branchList : undefined;
+      const branches = branchInputs
+        ? Math.max(1, branchInputs.length)
+        : Math.max(1, Math.floor(Number(input.branches) || 1));
+
+      if (!cleanedName) {
+        return {ok: false, message: 'يرجى إدخال اسم النشاط التجاري.'};
+      }
+      if (!/^07[578][0-9]{8}$/.test(normalizedPhone)) {
+        return {
+          ok: false,
+          message:
+            'يرجى إدخال رقم هاتف عراقي صحيح مكون من 11 رقماً (077xxxxxxxx أو 078xxxxxxxx أو 075xxxxxxxx).',
+        };
+      }
+      if (!cleanedCity) {
+        return {ok: false, message: 'يرجى اختيار المحافظة.'};
+      }
+
+      // Build and persist updated named branch records immediately
+      const existingBranches =
+        branchesByMerchant[merchantId] || readCafeBranchesLocal(merchantId);
+      const nextBranchInputs =
+        branchInputs ??
+        Array.from({length: branches}, (_, idx) => {
+          const existing = existingBranches[idx];
+          if (existing) {
+            return {
+              id: existing.id,
+              name: existing.name,
+              cashierName: existing.cashierName,
+              status: existing.status,
+            };
+          }
+          return {name: idx === 0 ? 'الفرع الرئيسي' : `الفرع ${idx + 1}`};
+        });
+      const nextBranchRecords = buildBranchRecordsForCafe(
+        merchantId,
+        cleanedCity,
+        nextBranchInputs,
+        currentMerchant?.shortCode
+      );
+      setBranchesByMerchant((prev) => ({...prev, [merchantId]: nextBranchRecords}));
+      void syncCafeBranchesDb(merchantId, nextBranchRecords);
+
+      if (supabaseConnection.status === 'connected' && isValidUuid(merchantId)) {
+        const {data, error, adminMessage} = await updateCafeDetailsDb(merchantId, {
+          name: cleanedName,
+          owner_name: cleanedOwnerName,
+          owner_phone: normalizedPhone,
+          city: cleanedCity,
+          branches,
+        });
+        if (error) {
+          console.error('[WAFR DB] Failed to save business details:', {
+            merchantId,
+            error,
+            adminMessage,
+          });
+          const message =
+            adminMessage || 'تعذر حفظ التعديلات حالياً. يرجى التحقق من البيانات وصلاحية الحساب.';
+          notify('تعذر حفظ التعديلات', message, 'warning');
+          return {ok: false, message};
+        }
+        const persisted = data ? mapDbCafeToMerchant(data) : null;
+        const resolvedCity = normalizeIraqiGovernorate(persisted?.city) || cleanedCity;
+        setState((prev) => ({
+          ...prev,
+          merchants: prev.merchants.map((m) =>
+            m.id === merchantId
+              ? {
+                  ...m,
+                  ...(persisted || {}),
+                  name: cleanedName,
+                  ownerName: cleanedOwnerName || undefined,
+                  contactName: cleanedOwnerName || 'إدارة النشاط التجاري',
+                  ownerPhone: normalizedPhone,
+                  city: resolvedCity,
+                  branches,
+                }
+              : m
+          ),
+        }));
+      } else {
+        setState((prev) => ({
+          ...prev,
+          merchants: prev.merchants.map((m) =>
+            m.id === merchantId
+              ? {
+                  ...m,
+                  name: cleanedName,
+                  ownerName: cleanedOwnerName || undefined,
+                  contactName: cleanedOwnerName || 'إدارة النشاط التجاري',
+                  ownerPhone: normalizedPhone,
+                  city: cleanedCity,
+                  branches,
+                }
+              : m
+          ),
+        }));
+      }
+
+      if (currentMerchant?.planId === 'vip') {
+        const newPrice = calculateMonthlySubscriptionPrice('vip', branches);
+        void updateCafeSubscriptionDb(merchantId, {monthly_price_iqd: newPrice});
+        notify(
+          'تم حفظ التعديلات بنجاح',
+          `عدد الفروع: ${branches} · السعر الشهري لباقة VIP: ${newPrice.toLocaleString('en-US')} د.ع`,
+          'success'
+        );
+      } else {
+        notify('تم حفظ التعديلات بنجاح', undefined, 'success');
+      }
+      return {ok: true};
+    },
+    [authUserProfile?.role, branchesByMerchant, notify, state.merchants, supabaseConnection.status]
+  );
+
+  const updateMerchantGpsSettings = useCallback(
+    async (merchantId: string, settings: CafeGpsSettings): Promise<{ok: boolean}> => {
+      if (authUserProfile?.role !== 'admin') {
+        notify('إعدادات النطاق الجغرافي متاحة للمدير العام فقط', undefined, 'warning');
+        return {ok: false};
+      }
+      const normalized: CafeGpsSettings = {
+        enabled: Boolean(settings.enabled),
+        latitude:
+          typeof settings.latitude === 'number' && Number.isFinite(settings.latitude)
+            ? settings.latitude
+            : undefined,
+        longitude:
+          typeof settings.longitude === 'number' && Number.isFinite(settings.longitude)
+            ? settings.longitude
+            : undefined,
+        radiusMeters: Math.max(50, Math.floor(settings.radiusMeters || 250)),
+      };
+
+      const res = await updateCafeGpsSettingsDb(merchantId, normalized);
+      setState((prev) => ({
+        ...prev,
+        merchants: prev.merchants.map((m) =>
+          m.id === merchantId
+            ? {
+                ...m,
+                gpsLockEnabled: normalized.enabled,
+                branchLatitude: normalized.latitude,
+                branchLongitude: normalized.longitude,
+                branchRadiusMeters: normalized.radiusMeters,
+              }
+            : m
+        ),
+      }));
+
+      if (res.ok) {
+        notify(
+          normalized.enabled
+            ? 'تم تفعيل التحقق من النطاق الجغرافي (GPS)'
+            : 'تم إيقاف التحقق من النطاق الجغرافي (GPS)',
+          normalized.enabled
+            ? `النطاق المسموح: ${normalized.radiusMeters.toLocaleString('en-US')} متر`
+            : undefined,
+          'success'
+        );
+      }
+      return res;
+    },
+    [authUserProfile?.role, notify]
+  );
+
+  const updateMerchantStatus = useCallback(
+    (merchantId: string, status: MerchantStatus) => {
+      if (authUserProfile?.role !== 'admin') {
+        notify('هذا الإجراء متاح للمدير العام فقط', undefined, 'warning');
+        return;
+      }
+      const target = state.merchants.find((m) => m.id === merchantId);
+      setState((prev) => ({
+        ...prev,
+        merchants: prev.merchants.map((m) => (m.id === merchantId ? {...m, status} : m)),
+      }));
+      if (supabaseConnection.status === 'connected') {
+        void updateCafeSubscriptionDb(merchantId, {status});
+      }
+      if (target) {
+        notify(`تم تحديث حالة ${target.name}`, `الحالة الجديدة: ${status}`, 'info');
+      }
+    },
+    [authUserProfile?.role, notify, state.merchants, supabaseConnection.status]
+  );
+
+  const deleteMerchant = useCallback(
+    async (merchantId: string): Promise<{ok: boolean}> => {
+      if (authUserProfile?.role !== 'admin') {
+        notify('هذا الإجراء متاح للمدير العام فقط', undefined, 'warning');
+        return {ok: false};
+      }
+
+      const target = state.merchants.find((m) => m.id === merchantId);
+      if (supabaseConnection.status === 'connected') {
+        try {
+          const res = await deleteCafeWithRelationsDb(merchantId);
+          if (!res.ok) {
+            console.error('[WAFR] deleteMerchant failed:', res.error);
+            return {ok: false};
+          }
+        } catch (err) {
+          console.error('[WAFR] deleteMerchant exception:', err);
+          return {ok: false};
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        merchants: prev.merchants.filter((m) => m.id !== merchantId),
+        customers: prev.customers.filter((c) => c.cafeId !== merchantId),
+        transactions: prev.transactions.filter((t) => t.merchantId !== merchantId),
+        vouchers: prev.vouchers.filter((v) => v.merchantId !== merchantId),
+        claimCodes: prev.claimCodes.filter((c) => c.merchantId !== merchantId),
+        rewards: prev.rewards.filter((r) => r.merchantId !== merchantId),
+        stampCards: prev.stampCards.filter((s) => s.merchantId !== merchantId),
+      }));
+
+      setBranchesByMerchant((prev) => {
+        const next = {...prev};
+        delete next[merchantId];
+        return next;
+      });
+      removeCafeBranchesLocal(merchantId);
+
+      if (selectedCustomerCafeId === merchantId) {
+        setSelectedCustomerCafeId(null);
+      }
+
+      notify(
+        'تم حذف النشاط التجاري بنجاح',
+        target ? `تمت إزالة ${target.name} وجميع البيانات المرتبطة به.` : undefined,
+        'success'
+      );
+      return {ok: true};
+    },
+    [
+      authUserProfile?.role,
+      notify,
+      selectedCustomerCafeId,
+      state.merchants,
+      supabaseConnection.status,
+    ]
+  );
+
+  const renewMerchantSubscription = useCallback(
+    async (
+      merchantId: string,
+      planId: SubscriptionPlanId,
+      paymentMethod: string
+    ): Promise<boolean> => {
+      const role = authUserProfile?.role;
+      const isAuthorized =
+        role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === merchantId);
+      if (!isAuthorized) {
+        notify('ليس لديك صلاحية تجديد هذا الاشتراك', undefined, 'warning');
+        return false;
+      }
+
+      const target = state.merchants.find((m) => m.id === merchantId);
+      const plan = getPlanById(planId);
+      const branchCount = Math.max(
+        1,
+        target?.branches || branchesByMerchant[merchantId]?.length || 1
+      );
+      const monthlyPrice = calculateMonthlySubscriptionPrice(planId, branchCount);
+      const billingLabel = formatMonthlyBillingLabel(planId, branchCount);
+      const durationDays = planId === 'free_trial' ? 14 : 30;
+      const nextExpiry = new Date(Date.now() + durationDays * 86400000)
+        .toISOString()
+        .slice(0, 10);
+
+      if (supabaseConnection.status === 'connected') {
+        const {error} = await updateCafeSubscriptionDb(merchantId, {
+          plan_name: planId,
+          status: 'نشط',
+          subscription_ends_at: nextExpiry,
+          monthly_price_iqd: monthlyPrice,
+        });
+        if (error) {
+          console.error('[WAFR Auth/DB] Subscription renewal failed:', error);
+          notify(
+            'تعذر تجديد الاشتراك حالياً',
+            'يرجى المحاولة مرة أخرى لاحقاً.',
+            'warning'
+          );
+          return false;
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        merchants: prev.merchants.map((m) =>
+          m.id === merchantId
+            ? {...m, planId, status: 'نشط', subscriptionEndsAt: nextExpiry}
+            : m
+        ),
+      }));
+      if (target) {
+        notify(
+          `تم تجديد اشتراك ${target.name} بنجاح`,
+          `${plan.name} (${billingLabel}) · صالح حتى ${nextExpiry} عبر ${paymentMethod}`,
+          'success'
+        );
+      }
+      return true;
+    },
+    [
+      authUserProfile?.cafeId,
+      authUserProfile?.role,
+      branchesByMerchant,
+      notify,
+      state.merchants,
+      supabaseConnection.status,
+    ]
+  );
+
+  const updateMerchantRewardRate = useCallback(
+    (merchantId: string, rawRate: number) => {
+      if (authUserProfile?.role !== 'admin') {
+        notify('تعديل نسبة المكافأة متاح للمدير العام فقط', undefined, 'warning');
+        return;
+      }
+      const clamped = Math.min(50, Math.max(1, Math.round(rawRate * 10) / 10));
+      const target = state.merchants.find((m) => m.id === merchantId);
+      setState((prev) => ({
+        ...prev,
+        merchants: prev.merchants.map((m) =>
+          m.id === merchantId
+            ? {...m, rewardRatePercent: clamped, pointsPer1000Iqd: clamped}
+            : m
+        ),
+      }));
+      if (supabaseConnection.status === 'connected') {
+        void updateCafeRewardPercentageDb(merchantId, clamped).then(({error}) => {
+          if (error) {
+            notify('تعذر حفظ النسبة حالياً', 'يرجى المحاولة مرة أخرى.', 'warning');
+          }
+        });
+      }
+      if (target) {
+        notify(
+          `تم تثبيت نسبة المكافأة لـ ${target.name} عند ${clamped}%`,
+          `تُطبّق تلقائياً على الفواتير والأكواد ومحفظة الزبون`,
+          'success'
+        );
+      }
+    },
+    [authUserProfile?.role, notify, state.merchants, supabaseConnection.status]
+  );
+
+  const updateMerchantRewardTitle = useCallback(
+    (merchantId: string, rawTitle: string) => {
+      const cleaned = rawTitle.trim();
+      if (!cleaned) {
+        notify('يرجى كتابة اسم المكافأة أولاً', 'مثال: قهوة مجانية أو أركيلة مجانية', 'warning');
+        return false;
+      }
+      const target = state.merchants.find((m) => m.id === merchantId);
+      if (!target) return false;
+
+      const autoPreset = getPresetImageForRewardTitle(cleaned);
+      const nextImage = target.rewardImageIsCustom
+        ? target.rewardImageUrl ?? ''
+        : autoPreset ?? target.rewardImageUrl ?? '';
+
+      setState((prev) => {
+        const primaryRewardId = prev.rewards.find((r) => r.merchantId === merchantId)?.id;
+        return {
+          ...prev,
+          merchants: prev.merchants.map((m) =>
+            m.id === merchantId
+              ? {...m, rewardTitle: cleaned, rewardImageUrl: nextImage}
+              : m
+          ),
+          stampCards: prev.stampCards.map((card) =>
+            card.merchantId === merchantId ? {...card, rewardLabel: cleaned} : card
+          ),
+          rewards: primaryRewardId
+            ? prev.rewards.map((r) =>
+                r.id === primaryRewardId ? {...r, title: cleaned, imageUrl: nextImage || undefined} : r
+              )
+            : prev.rewards,
+        };
+      });
+
+      if (supabaseConnection.status === 'connected') {
+        void updateCafeMerchantFieldsDb(merchantId, {
+          reward_name: cleaned,
+          reward_image_url: nextImage || null,
+        });
+      }
+
+      notify(
+        `تم تحديث مكافأة ${target.name}`,
+        `المكافأة الحالية للزبائن: ${cleaned}`,
+        'success'
+      );
+      return true;
+    },
+    [notify, state.merchants, supabaseConnection.status]
+  );
+
+  const updateMerchantRewardConfig = useCallback(
+    (
+      merchantId: string,
+      config: {rewardTitle: string; rewardImageUrl: string; rewardImageIsCustom: boolean}
+    ) => {
+      const cleanedTitle = config.rewardTitle.trim();
+      if (!cleanedTitle) {
+        notify('يرجى كتابة اسم المكافأة أولاً', 'مثال: قهوة مجانية أو أركيلة مجانية', 'warning');
+        return false;
+      }
+      const target = state.merchants.find((m) => m.id === merchantId);
+      if (!target) return false;
+
+      const cleanImage = config.rewardImageUrl.trim();
+      setState((prev) => {
+        const primaryRewardId = prev.rewards.find((r) => r.merchantId === merchantId)?.id;
+        return {
+          ...prev,
+          merchants: prev.merchants.map((m) =>
+            m.id === merchantId
+              ? {
+                  ...m,
+                  rewardTitle: cleanedTitle,
+                  rewardImageUrl: cleanImage,
+                  rewardImageIsCustom: config.rewardImageIsCustom,
+                }
+              : m
+          ),
+          stampCards: prev.stampCards.map((card) =>
+            card.merchantId === merchantId ? {...card, rewardLabel: cleanedTitle} : card
+          ),
+          rewards: primaryRewardId
+            ? prev.rewards.map((r) =>
+                r.id === primaryRewardId
+                  ? {...r, title: cleanedTitle, imageUrl: cleanImage || undefined}
+                  : r
+              )
+            : prev.rewards,
+        };
+      });
+
+      if (supabaseConnection.status === 'connected') {
+        void updateCafeMerchantFieldsDb(merchantId, {
+          reward_name: cleanedTitle,
+          reward_image_url: cleanImage || null,
+        }).then(({error}) => {
+          if (error) {
+            notify('تعذر حفظ المكافأة حالياً', 'يرجى المحاولة مرة أخرى.', 'warning');
+          }
+        });
+      }
+
+      notify(
+        `تم حفظ مكافأة وصورة ${target.name}`,
+        `${cleanedTitle} · ظاهرة الآن للزبائن والكاشير`,
+        'success'
+      );
+      return true;
+    },
+    [notify, state.merchants, supabaseConnection.status]
+  );
+
+  const addMerchantReward = useCallback(
+    (input: {
+      merchantId: string;
+      title: string;
+      description: string;
+      category: RewardItem['category'];
+      rewardMode?: RewardMode;
+      pointsCost: number;
+      stampsCost?: number;
+      voucherLabel?: string;
+      valueIqd: number;
+      isActive?: boolean;
+      imageUrl?: string;
+    }) => {
+      const role = authUserProfile?.role;
+      const allowed =
+        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === input.merchantId);
+      if (!allowed) {
+        notify('ليس لديك صلاحية إضافة مكافآت لهذا النشاط التجاري', undefined, 'warning');
+        return null;
+      }
+
+      const merchant = state.merchants.find((m) => m.id === input.merchantId);
+      const cleanedTitle = input.title.trim();
+      if (!merchant || !cleanedTitle) return null;
+
+      const mode: RewardMode = input.rewardMode === 'voucher' ? 'voucher' : 'points';
+      const cleanedImage =
+        input.imageUrl?.trim() || getPresetImageForRewardTitle(cleanedTitle) || undefined;
+      const newReward: RewardItem = {
+        id: `rew-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`,
+        merchantId: merchant.id,
+        merchantName: merchant.name,
+        title: cleanedTitle,
+        description: input.description.trim(),
+        category: input.category,
+        rewardMode: mode,
+        pointsCost: mode === 'points' ? Math.max(1, Math.round(input.pointsCost || 50)) : 0,
+        stampsCost:
+          mode === 'voucher' && input.stampsCost && input.stampsCost > 0
+            ? Math.round(input.stampsCost)
+            : undefined,
+        voucherLabel: mode === 'voucher' ? input.voucherLabel?.trim() || undefined : undefined,
+        valueIqd: Math.max(500, Math.round(input.valueIqd || 5000)),
+        stockLeft: 99,
+        validDays: 30,
+        isActive: input.isActive !== false,
+        imageUrl: cleanedImage,
+      };
+
+      const updatedCafeRewards = [
+        newReward,
+        ...state.rewards.filter((r) => r.merchantId === merchant.id),
+      ];
+      setState((prev) => ({
+        ...prev,
+        rewards: [newReward, ...prev.rewards],
+      }));
+
+      void saveRewardToSupabaseDb('create', newReward, updatedCafeRewards).then(
+        ({persistedId}) => {
+          if (persistedId && persistedId !== newReward.id) {
+            setState((prev) => ({
+              ...prev,
+              rewards: prev.rewards.map((r) =>
+                r.id === newReward.id ? {...r, id: persistedId} : r
+              ),
+            }));
+          }
+        }
+      );
+
+      notify('تمت إضافة المكافأة للكتالوج بنجاح', `${cleanedTitle} · ${merchant.name}`, 'success');
+      return newReward;
+    },
+    [authUserProfile?.cafeId, authUserProfile?.role, notify, state.merchants, state.rewards]
+  );
+
+  const updateMerchantReward = useCallback(
+    (
+      rewardId: string,
+      input: {
+        title: string;
+        description: string;
+        category: RewardItem['category'];
+        rewardMode: RewardMode;
+        pointsCost: number;
+        stampsCost?: number;
+        voucherLabel?: string;
+        valueIqd: number;
+        isActive?: boolean;
+        imageUrl?: string;
+      }
+    ) => {
+      const target = state.rewards.find((r) => r.id === rewardId);
+      if (!target) return false;
+
+      const role = authUserProfile?.role;
+      const allowed =
+        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === target.merchantId);
+      if (!allowed) {
+        notify('ليس لديك صلاحية تعديل مكافآت هذا النشاط التجاري', undefined, 'warning');
+        return false;
+      }
+
+      const cleanedTitle = input.title.trim();
+      if (!cleanedTitle) return false;
+
+      const mode: RewardMode = input.rewardMode === 'voucher' ? 'voucher' : 'points';
+      const updatedReward: RewardItem = {
+        ...target,
+        title: cleanedTitle,
+        description: input.description.trim(),
+        category: input.category,
+        rewardMode: mode,
+        pointsCost: mode === 'points' ? Math.max(1, Math.round(input.pointsCost || 50)) : 0,
+        stampsCost:
+          mode === 'voucher' && input.stampsCost && input.stampsCost > 0
+            ? Math.round(input.stampsCost)
+            : undefined,
+        voucherLabel: mode === 'voucher' ? input.voucherLabel?.trim() || undefined : undefined,
+        valueIqd: Math.max(500, Math.round(input.valueIqd || 5000)),
+        isActive: typeof input.isActive === 'boolean' ? input.isActive : target.isActive !== false,
+        imageUrl: input.imageUrl?.trim() || getPresetImageForRewardTitle(cleanedTitle) || undefined,
+      };
+
+      const updatedCafeRewards = state.rewards
+        .filter((r) => r.merchantId === target.merchantId)
+        .map((r) => (r.id === rewardId ? updatedReward : r));
+
+      setState((prev) => ({
+        ...prev,
+        rewards: prev.rewards.map((r) => (r.id === rewardId ? updatedReward : r)),
+      }));
+
+      void saveRewardToSupabaseDb('update', updatedReward, updatedCafeRewards);
+      notify('تم تحديث المكافأة بنجاح', cleanedTitle, 'success');
+      return true;
+    },
+    [authUserProfile?.cafeId, authUserProfile?.role, notify, state.rewards]
+  );
+
+  const toggleMerchantRewardActive = useCallback(
+    (rewardId: string) => {
+      const target = state.rewards.find((r) => r.id === rewardId);
+      if (!target) return;
+
+      const role = authUserProfile?.role;
+      const allowed =
+        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === target.merchantId);
+      if (!allowed) {
+        notify('ليس لديك صلاحية تعديل هذه المكافأة', undefined, 'warning');
+        return;
+      }
+
+      const nextActive = target.isActive === false;
+      const updatedReward: RewardItem = {...target, isActive: nextActive};
+      const updatedCafeRewards = state.rewards
+        .filter((r) => r.merchantId === target.merchantId)
+        .map((r) => (r.id === rewardId ? updatedReward : r));
+
+      setState((prev) => ({
+        ...prev,
+        rewards: prev.rewards.map((r) => (r.id === rewardId ? updatedReward : r)),
+      }));
+
+      void saveRewardToSupabaseDb('update', updatedReward, updatedCafeRewards);
+      notify(
+        nextActive ? `تم تفعيل مكافأة ${target.title}` : `تم إيقاف مكافأة ${target.title}`,
+        nextActive ? 'ظاهرة الآن في محفظة الزبائن' : 'تم إخفاؤها مؤقتاً من محفظة الزبائن',
+        'info'
+      );
+    },
+    [authUserProfile?.cafeId, authUserProfile?.role, notify, state.rewards]
+  );
+
+  const deleteMerchantReward = useCallback(
+    (rewardId: string) => {
+      const target = state.rewards.find((r) => r.id === rewardId);
+      if (!target) return;
+
+      const role = authUserProfile?.role;
+      const allowed =
+        !role || role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === target.merchantId);
+      if (!allowed) {
+        notify('ليس لديك صلاحية حذف هذه المكافأة', undefined, 'warning');
+        return;
+      }
+
+      const remainingCafeRewards = state.rewards.filter(
+        (r) => r.merchantId === target.merchantId && r.id !== rewardId
+      );
+
+      setState((prev) => ({
+        ...prev,
+        rewards: prev.rewards.filter((r) => r.id !== rewardId),
+      }));
+
+      void deleteRewardFromSupabaseDb(target.merchantId, rewardId, remainingCafeRewards);
+      notify('تم حذف المكافأة', target.title, 'info');
+    },
+    [authUserProfile?.cafeId, authUserProfile?.role, notify, state.rewards]
+  );
+
+  const addMerchant = useCallback(
+    (input: {
+      name: string;
+      ownerPhone?: string;
+      ownerEmail?: string;
+      category?: string;
+      city: string;
+      branches: number;
+      branchNames?: string[];
+      contactName: string;
+      rewardRatePercent: number;
+      planId: SubscriptionPlanId;
+      onPersisted?: (merchant: Merchant, branches: MerchantBranchRecord[]) => void;
+    }): {
+      ok: boolean;
+      message?: string;
+      createdMerchant?: Merchant;
+      createdBranches?: MerchantBranchRecord[];
+      persistingRemotely?: boolean;
+    } => {
+      const cleanedName = input.name.trim();
+      const cleanedContact = input.contactName.trim();
+      const normalizedPhone = (input.ownerPhone || '')
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[\s\-()]+/g, '')
+        .trim();
+
+      if (!cleanedName) {
+        const message = 'يرجى إدخال اسم النشاط التجاري أولاً.';
+        notify(message, undefined, 'warning');
+        return {ok: false, message};
+      }
+      if (!cleanedContact) {
+        const message = 'يرجى إدخال اسم صاحب النشاط التجاري.';
+        notify(message, undefined, 'warning');
+        return {ok: false, message};
+      }
+      if (!/^07[578][0-9]{8}$/.test(normalizedPhone)) {
+        const message =
+          'يرجى إدخال رقم هاتف عراقي صحيح مكون من 11 رقماً (077xxxxxxxx أو 078xxxxxxxx أو 075xxxxxxxx).';
+        notify('رقم الهاتف غير صحيح', message, 'warning');
+        return {ok: false, message};
+      }
+
+      const rawEmail = (input.ownerEmail || '').trim().toLowerCase();
+      const resolvedOwnerEmail =
+        rawEmail && rawEmail.includes('@')
+          ? rawEmail
+          : `owner-${normalizedPhone}@wafr.iq`;
+
+      const selectedPlanId: SubscriptionPlanId =
+        input.planId === 'free_trial' ? 'free_trial' : 'vip';
+      const durationDays = selectedPlanId === 'free_trial' ? 14 : 30;
+      const {date} = nowDateAndTime();
+      const expiry = new Date(Date.now() + durationDays * 86400000).toISOString().slice(0, 10);
+      const clampedRate = Math.min(50, Math.max(1, Math.round(input.rewardRatePercent * 10) / 10));
+      const providedBranchNames = (input.branchNames || []).map((n) => n.trim());
+      const branchCount = Math.max(
+        1,
+        providedBranchNames.length > 0
+          ? providedBranchNames.length
+          : Math.floor(Number(input.branches) || 1)
+      );
+      const normalizedBranchNames = Array.from({length: branchCount}, (_, idx) => {
+        const custom = providedBranchNames[idx];
+        return custom || (idx === 0 ? 'الفرع الرئيسي' : `الفرع ${idx + 1}`);
+      });
+      const monthlyPrice = calculateMonthlySubscriptionPrice(selectedPlanId, branchCount);
+      const shortCode = `IQ${Math.floor(10 + Math.random() * 89)}`;
+      const tempId = `mer-${Date.now()}`;
+
+      const newMerchant: Merchant = {
+        id: tempId,
+        name: cleanedName,
+        category: input.category?.trim() || 'نشاط تجاري',
+        city: input.city,
+        branches: branchCount,
+        activeMembers: 0,
+        monthlyVolumePoints: 0,
+        redemptionRate: 0,
+        rewardRatePercent: clampedRate,
+        pointsPer1000Iqd: clampedRate,
+        rewardTitle: 'قهوة مجانية ☕',
+        rewardImageUrl: ASSETS.coffee,
+        birthdaySettings: {...DEFAULT_BIRTHDAY_SETTINGS},
+        planId: selectedPlanId,
+        subscriptionEndsAt: expiry,
+        status: 'نشط',
+        joinedAt: date,
+        contactName: cleanedContact,
+        ownerName: cleanedContact,
+        ownerPhone: normalizedPhone,
+        accentGradient: 'from-[#071022] via-[#122952] to-[#1D63ED]',
+        shortCode,
+      };
+
+      const initialBranches = buildBranchRecordsForCafe(
+        tempId,
+        input.city,
+        normalizedBranchNames,
+        shortCode
+      );
+      saveCafeBranchesLocal(tempId, initialBranches);
+      setBranchesByMerchant((prev) => ({...prev, [tempId]: initialBranches}));
+
+      setState((prev) => ({
+        ...prev,
+        merchants: [newMerchant, ...prev.merchants],
+      }));
+      setCafesEmpty(false);
+
+      if (supabaseConnection.status === 'connected') {
+        void insertCafeRow(
+          {
+            name: newMerchant.name,
+            owner_name: cleanedContact,
+            owner_email: resolvedOwnerEmail,
+            owner_phone: normalizedPhone,
+            city: newMerchant.city,
+            branches: branchCount,
+            monthly_price_iqd: monthlyPrice,
+            reward_percentage: clampedRate,
+            reward_name: newMerchant.rewardTitle,
+            reward_image_url: newMerchant.rewardImageUrl,
+            birthday_reward_enabled: newMerchant.birthdaySettings.enabled,
+            birthday_reward_name: newMerchant.birthdaySettings.giftLabel,
+            plan_name: selectedPlanId,
+            subscription_ends_at: expiry,
+            status: newMerchant.status,
+          },
+          {onDuplicate: 'append_suffix'}
+        ).then(({data, error}) => {
+          if (error) {
+            console.error('[WAFR DB] Insert cafe failed:', error);
+            notify('تعذر حفظ النشاط التجاري حالياً', 'يرجى المحاولة مرة أخرى.', 'warning');
+          } else if (data) {
+            const persisted = mapDbCafeToMerchant(data);
+            const resolvedOwnerName = persisted.ownerName || cleanedContact;
+            const migratedBranches = buildBranchRecordsForCafe(
+              persisted.id,
+              persisted.city || input.city,
+              normalizedBranchNames,
+              persisted.shortCode || shortCode
+            );
+            removeCafeBranchesLocal(tempId);
+            void syncCafeBranchesDb(persisted.id, migratedBranches);
+            setBranchesByMerchant((prev) => {
+              const next = {...prev};
+              delete next[tempId];
+              next[persisted.id] = migratedBranches;
+              return next;
+            });
+
+            const mergedMerchant: Merchant = {
+              ...persisted,
+              city: persisted.city || newMerchant.city,
+              branches: branchCount,
+              ownerName: resolvedOwnerName,
+              contactName: resolvedOwnerName,
+              ownerPhone: persisted.ownerPhone || normalizedPhone,
+            };
+            setState((prev) => ({
+              ...prev,
+              merchants: prev.merchants.map((m) => (m.id === tempId ? mergedMerchant : m)),
+            }));
+            input.onPersisted?.(mergedMerchant, migratedBranches);
+          }
+        });
+      }
+
+      const selectedPlan = getPlanById(selectedPlanId);
+      const billingLabel = formatMonthlyBillingLabel(selectedPlanId, branchCount);
+      notify(
+        `حياك الله! انضم ${newMerchant.name} لمنصة وفر`,
+        `${selectedPlan.name} (${billingLabel}) · ${branchCount} ${branchCount === 1 ? 'فرع' : 'فروع'} · نسبة المكافأة: ${clampedRate}%`,
+        'success'
+      );
+      return {
+        ok: true,
+        createdMerchant: newMerchant,
+        createdBranches: initialBranches,
+        persistingRemotely: supabaseConnection.status === 'connected',
+      };
+    },
+    [notify, supabaseConnection.status]
+  );
+
+  const createDemoCafeInSupabase = useCallback(async () => {
+    setIsSyncingSupabase(true);
+    try {
+      const demoExpiry = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+      const {data, error, reusedExisting, usedEmail} = await insertCafeRow(
+        {
+          name: 'كافيه المنصور',
+          owner_email: 'demo-mansour@wafr.iq',
+          owner_phone: '07701234567',
+          city: 'بغداد',
+          reward_percentage: 10,
+          reward_name: 'قهوة مجانية ☕',
+          reward_image_url: ASSETS.coffee,
+          birthday_reward_enabled: true,
+          birthday_reward_name: 'قهوة مجانية ☕',
+          plan_name: 'vip',
+          subscription_ends_at: demoExpiry,
+          status: 'نشط',
+        },
+        {onDuplicate: 'fetch_existing'}
+      );
+      if (error || !data) {
+        notify(
+          'تعذر إنشاء النشاط التجاري التجريبي',
+          error?.message || 'تحقق من صلاحيات الإضافة ثم حاول مرة أخرى.',
+          'warning'
+        );
+        return false;
+      }
+      await refreshFromSupabase();
+      notify(
+        reusedExisting
+          ? 'تم تحميل النشاط التجاري التجريبي الموجود ✅'
+          : 'تم إنشاء نشاط تجاري تجريبي بنجاح ✅',
+        `كافيه المنصور (${usedEmail || 'demo-mansour@wafr.iq'}) · نسبة مكافأة 10%`,
+        'success'
+      );
+      return true;
+    } finally {
+      setIsSyncingSupabase(false);
+    }
+  }, [notify, refreshFromSupabase]);
+
+  const updateMerchantRules = useCallback(
+    (partial: Partial<MerchantRules>) => {
+      setState((prev) => ({
+        ...prev,
+        merchantRules: {...prev.merchantRules, ...partial},
+      }));
+      notify('تم حفظ إعدادات الولاء', 'التحديث تفعّل فوراً في نقطة البيع', 'info');
+    },
+    [notify]
+  );
+
+  const addCampaign = useCallback(
+    (campaign: Omit<MerchantCampaign, 'id' | 'redemptions'>) => {
+      const created: MerchantCampaign = {
+        ...campaign,
+        id: `cmp-${Date.now()}`,
+        redemptions: 0,
+      };
+      setState((prev) => ({
+        ...prev,
+        campaigns: [created, ...prev.campaigns],
+      }));
+      notify('تم إطلاق الحملة بنجاح', created.title, 'success');
+    },
+    [notify]
+  );
+
+  const generateClaimCodes = useCallback(
+    (params: {
+      merchantId: string;
+      count: number;
+      rewardType: ClaimCodeRewardType;
+      value: number;
+    }) => {
+      const merchant = state.merchants.find((m) => m.id === params.merchantId);
+      if (!merchant || params.count <= 0) return [];
+
+      const {date, time} = nowDateAndTime();
+      const existing = new Set(state.claimCodes.map((c) => c.code.toUpperCase()));
+      const prefixes = ['WFR', 'KAF'];
+      const created: ClaimCode[] = [];
+
+      for (let i = 0; i < params.count; i++) {
+        let candidate = '';
+        let tries = 0;
+        do {
+          const prefix = prefixes[i % prefixes.length];
+          const num = Math.floor(1000 + Math.random() * 8999);
+          candidate = `${prefix}-${num}`;
+          tries++;
+        } while (existing.has(candidate) && tries < 40);
+
+        existing.add(candidate);
+        created.push({
+          id: `cc-${Date.now()}-${i}`,
+          code: candidate,
+          merchantId: merchant.id,
+          merchantName: merchant.name,
+          rewardType: params.rewardType,
+          value: params.value,
+          status: 'متاح',
+          createdAt: `${date} ${time}`,
+        });
+      }
+
+      setState((prev) => ({
+        ...prev,
+        claimCodes: [...created, ...prev.claimCodes],
+      }));
+
+      if (supabaseConnection.status === 'connected') {
+        void insertClaimCodesDb(
+          created.map((c) => ({
+            cafe_id: merchant.id,
+            code: c.code,
+            reward_type: c.rewardType,
+            points_value: c.value,
+            is_used: false,
+          }))
+        ).then(({error}) => {
+          if (error) {
+            notify('تعذر حفظ الأكواد حالياً', 'يرجى المحاولة مرة أخرى.', 'warning');
+          }
+        });
+      }
+
+      const valueLabel =
+        params.rewardType === 'stamp'
+          ? `+${params.value} ختم`
+          : `+${params.value.toLocaleString('en-US')} نقطة`;
+      notify(
+        `تم توليد ${created.length} كود جديد بنجاح`,
+        `${merchant.name} · قيمة كل كود: ${valueLabel}`,
+        'success'
+      );
+      return created;
+    },
+    [notify, state.claimCodes, state.merchants, supabaseConnection.status]
+  );
+
+  const redeemClaimCode = useCallback(
+    async (rawCode: string, expectedCafeId?: string) => {
+      const normalized = rawCode.trim().toUpperCase();
+      if (!normalized) {
+        return {
+          ok: false,
+          reason: 'invalid' as const,
+          message: 'الكود غير صحيح، يرجى التأكد منه',
+        };
+      }
+
+      const found = state.claimCodes.find((c) => c.code.toUpperCase() === normalized);
+      if (!found) {
+        notify('الكود غير صحيح', 'يرجى التأكد من الحروف والأرقام وإعادة المحاولة', 'warning');
+        return {
+          ok: false,
+          reason: 'invalid' as const,
+          message: 'الكود غير صحيح، يرجى التأكد منه',
+        };
+      }
+
+      if (expectedCafeId && found.merchantId !== expectedCafeId) {
+        const message =
+          'هذا الكود خاص بنشاط تجاري آخر ولا يمكن تفعيله داخل هذا النشاط. افتح النشاط الصحيح لتفعيله.';
+        notify('كود تابع لنشاط آخر', message, 'warning');
+        return {
+          ok: false,
+          reason: 'wrong_cafe' as const,
+          message,
+        };
+      }
+
+      if (found.status === 'مستخدم') {
+        notify('كود مستخدم مسبقاً', `تم استخدام ${found.code} من قبل`, 'warning');
+        return {
+          ok: false,
+          reason: 'used' as const,
+          message: 'عذراً، هذا الكود تم استخدامه مسبقاً',
+          claimCode: found,
+        };
+      }
+
+      const cafeCustomer = customerAuthProfile
+        ? await ensureCustomerRecordForCafe(found.merchantId)
+        : getCustomerRecordForCafe(found.merchantId) ?? activeCustomer;
+
+      if (!cafeCustomer) {
+        return {
+          ok: false,
+          reason: 'invalid' as const,
+          message: 'يرجى تسجيل الدخول بحسابك أولاً لتفعيل الكود.',
+        };
+      }
+
+      const {date, time} = nowDateAndTime();
+      const usedAt = `${date} ${time}`;
+      const reference = makeReference();
+      const isStamp = found.rewardType === 'stamp';
+      const pointsDelta = isStamp ? 25 : found.value;
+
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference,
+        date,
+        time,
+        customerId: cafeCustomer.id,
+        customerName: cafeCustomer.name,
+        merchantId: found.merchantId,
+        merchantName: found.merchantName,
+        branch: 'تفعيل كود الكاشير',
+        employeeName: found.code,
+        type: isStamp ? 'ختم جديد' : 'كسب نقاط',
+        pointsDelta,
+        stampsDelta: isStamp ? found.value : undefined,
+        note: isStamp
+          ? `تفعيل كود ${found.code} — إضافة ${found.value === 1 ? 'ختم' : `${found.value} أختام`}`
+          : `تفعيل كود ${found.code} — إضافة ${found.value.toLocaleString('en-US')} نقطة`,
+      };
+
+      if (supabaseConnection.status === 'connected' && isValidUuid(found.merchantId)) {
+        const consumed = await verifyAndConsumeClaimCodeDb(
+          found.merchantId,
+          found.code,
+          cafeCustomer.id
+        );
+        if (consumed.reason === 'used') {
+          notify('تنبيه: هذا الكود تم استخدامه مسبقاً', found.code, 'warning');
+          void refreshFromSupabase();
+          return {
+            ok: false,
+            reason: 'used' as const,
+            message: 'عذراً، هذا الكود تم استخدامه مسبقاً',
+            claimCode: found,
+          };
+        }
+        if (consumed.reason === 'ok') {
+          await Promise.all([
+            updateCustomerDb(
+              cafeCustomer.id,
+              {
+                points_balance: cafeCustomer.points + pointsDelta,
+                last_visit_at: new Date().toISOString(),
+              },
+              found.merchantId
+            ),
+            insertTransactionDb({
+              cafe_id: found.merchantId,
+              customer_id: cafeCustomer.id,
+              type: newTx.type,
+              points_delta: pointsDelta,
+              note: newTx.note,
+            }),
+          ]);
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        claimCodes: prev.claimCodes.map((c) =>
+          c.id === found.id
+            ? {
+                ...c,
+                status: 'مستخدم',
+                usedByCustomerId: cafeCustomer.id,
+                usedByCustomerName: cafeCustomer.name,
+                usedAt,
+              }
+            : c
+        ),
+        stampCards: isStamp
+          ? prev.stampCards.map((card) =>
+              card.merchantId === found.merchantId
+                ? {
+                    ...card,
+                    currentStamps: Math.min(card.totalStamps, card.currentStamps + found.value),
+                    lastVisit: date,
+                  }
+                : card
+            )
+          : prev.stampCards,
+        customers: prev.customers.map((c) =>
+          c.id === cafeCustomer.id && (!c.cafeId || c.cafeId === found.merchantId)
+            ? {
+                ...c,
+                points: c.points + pointsDelta,
+                lifetimePoints: c.lifetimePoints + pointsDelta,
+                totalVisits: c.totalVisits + 1,
+                totalSavedIqd: c.totalSavedIqd + pointsDelta * POINT_VALUE_IQD,
+              }
+            : c
+        ),
+        transactions: [newTx, ...prev.transactions],
+      }));
+
+      const successMessage = isStamp
+        ? `مبروك! تم إضافة ${found.value === 1 ? 'ختم' : `${found.value} أختام`} لبطاقتك في ${found.merchantName} بنجاح`
+        : `مبروك! تم إضافة ${found.value.toLocaleString('en-US')} نقطة لرصيدك في ${found.merchantName} بنجاح`;
+
+      notify(successMessage, `${found.merchantName} · ${found.code}`, 'success');
+      return {
+        ok: true,
+        message: successMessage,
+        claimCode: {
+          ...found,
+          status: 'مستخدم' as const,
+          usedByCustomerId: cafeCustomer.id,
+          usedByCustomerName: cafeCustomer.name,
+          usedAt,
+        },
+      };
+    },
+    [
+      activeCustomer,
+      customerAuthProfile,
+      ensureCustomerRecordForCafe,
+      getCustomerRecordForCafe,
+      notify,
+      refreshFromSupabase,
+      state.claimCodes,
+      supabaseConnection.status,
+    ]
+  );
+
+  const updateCustomerBirthDate = useCallback(
+    (customerId: string, day: number, month: number) => {
+      const target = state.customers.find((c) => c.id === customerId);
+      if (!target) return false;
+      if (target.birthDateLocked) {
+        notify('تم تثبيت تاريخ الميلاد مسبقاً', 'يمكن تعديل تاريخ الميلاد مرة واحدة فقط للحماية من التكرار', 'warning');
+        return false;
+      }
+      const validDay = Math.min(31, Math.max(1, Math.round(day)));
+      const validMonth = Math.min(12, Math.max(1, Math.round(month)));
+
+      setState((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) =>
+          c.id === customerId
+            ? {...c, birthDay: validDay, birthMonth: validMonth, birthDateLocked: true}
+            : c
+        ),
+      }));
+      if (supabaseConnection.status === 'connected' && isValidUuid(customerId)) {
+        const birthIso = formatBirthDateIso(validDay, validMonth);
+        void updateCustomerDb(customerId, {birth_date: birthIso}, target.cafeId);
+      }
+      notify('تم حفظ وتثبيت تاريخ الميلاد بنجاح', 'رح توصلك تهنئة وهدية خاصة بيوم ميلادك!', 'success');
+      return true;
+    },
+    [notify, state.customers, supabaseConnection.status]
+  );
+
+  const openBirthdayGiftFromPush = useCallback(
+    (merchantId: string, customerId: string) => {
+      const {day, month} = getTodayMonthDay();
+      setState((prev) => ({
+        ...prev,
+        activeCustomerId: customerId,
+        customers: prev.customers.map((c) =>
+          c.id === customerId ? {...c, birthDay: day, birthMonth: month} : c
+        ),
+      }));
+      setBirthdayFocusRequest({merchantId, customerId, nonce: Date.now()});
+      setPushBanner(null);
+      setRoute('customer');
+    },
+    [setRoute]
+  );
+
+  const requestPushPermission = useCallback(async (): Promise<PushPermissionStatus> => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setPushPermission('unsupported');
+      notify(
+        'المتصفح لا يدعم إشعارات الدفع',
+        'سيعمل البديل الداخلي المنزلق تلقائياً عند أعياد الميلاد',
+        'info'
+      );
+      return 'unsupported';
+    }
+
+    try {
+      const permission = (await Notification.requestPermission()) as PushPermissionStatus;
+      setPushPermission(permission);
+      if (permission === 'granted') {
+        notify('تم تفعيل إشعارات العروض وأعياد الميلاد ✅', 'ستصلك تنبيهات الهدايا مباشرة عبر المتصفح', 'success');
+      } else if (permission === 'denied') {
+        notify(
+          'تم رفض إذن الإشعارات من المتصفح',
+          'لا تقلق! سيظهر لك شريط إشعار داخلي أنيق بديلاً عنها',
+          'warning'
+        );
+      } else {
+        notify('لم يتم تفعيل الإشعارات بعد', 'يمكنك المحاولة مرة أخرى في أي وقت', 'info');
+      }
+      return permission;
+    } catch {
+      const fallback = getBrowserNotificationPermission();
+      setPushPermission(fallback);
+      notify(
+        'تعذر طلب إذن الإشعارات حالياً',
+        'سيعمل شريط الإشعار الداخلي كبديل تلقائي',
+        'info'
+      );
+      return fallback;
+    }
+  }, [notify]);
+
+  const triggerBirthdayPushNotification = useCallback(
+    (merchantId: string, customerId?: string) => {
+      const targetCustomer =
+        state.customers.find((c) => c.id === (customerId || activeCustomer.id)) ?? activeCustomer;
+      const merchant = state.merchants.find((m) => m.id === merchantId) ?? state.merchants[0];
+      if (!merchant) return;
+
+      const settings = merchant.birthdaySettings;
+      const giftLabel =
+        settings.rewardType === 'points'
+          ? `+${settings.pointsBonus.toLocaleString('en-US')} نقطة إضافية`
+          : settings.giftLabel.trim() || merchant.rewardTitle;
+
+      const title = `كل عام وأنت بخير يا ${targetCustomer.name}! 🎉`;
+      const body = `${merchant.name} يهديك ${giftLabel} بمناسبة عيد ميلادك! اضغط لاستلام قسيمتك الآن.`;
+      const imageUrl = getPresetImageForRewardTitle(giftLabel) || merchant.rewardImageUrl;
+
+      const currentPerm = getBrowserNotificationPermission();
+      setPushPermission(currentPerm);
+
+      let dispatchedNative = false;
+      if (currentPerm === 'granted' && typeof window !== 'undefined' && 'Notification' in window) {
+        try {
+          const nativeNotif = new Notification(title, {
+            body,
+            icon: imageUrl || undefined,
+            dir: 'rtl',
+            lang: 'ar',
+            tag: `wafr-bday-${merchant.id}-${targetCustomer.id}`,
+          });
+          nativeNotif.onclick = () => {
+            try {
+              window.focus();
+            } catch {
+              // ignore focus restrictions
+            }
+            openBirthdayGiftFromPush(merchant.id, targetCustomer.id);
+            nativeNotif.close();
+          };
+          dispatchedNative = true;
+          notify(
+            `تم إرسال إشعار Push حقيقي لـ ${targetCustomer.name} 🎉`,
+            'اضغط على الإشعار لفتح بطاقة هدية عيد الميلاد مباشرة',
+            'success'
+          );
+        } catch {
+          dispatchedNative = false;
+        }
+      }
+
+      if (!dispatchedNative) {
+        setPushBanner({
+          id: Date.now(),
+          title,
+          body,
+          merchantId: merchant.id,
+          merchantName: merchant.name,
+          customerId: targetCustomer.id,
+          giftLabel,
+          imageUrl,
+        });
+      }
+    },
+    [activeCustomer, notify, openBirthdayGiftFromPush, state.customers, state.merchants]
+  );
+
+  const simulateCustomerBirthdayToday = useCallback(
+    (customerId: string, merchantId?: string) => {
+      const target = state.customers.find((c) => c.id === customerId);
+      if (!target) return;
+      const {day, month} = getTodayMonthDay();
+
+      setState((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) =>
+          c.id === customerId
+            ? {
+                ...c,
+                birthDay: day,
+                birthMonth: month,
+              }
+            : c
+        ),
+      }));
+      notify(
+        `تم تفعيل محاكاة عيد ميلاد ${target.name} اليوم 🎉`,
+        'افتح محفظة الزبون أو قسم أعياد ميلاد اليوم لرؤية التهنئة والهدية',
+        'info'
+      );
+      const targetMerchantId =
+        merchantId || state.merchants.find((m) => m.status === 'نشط')?.id || state.merchants[0]?.id;
+      if (targetMerchantId) {
+        triggerBirthdayPushNotification(targetMerchantId, customerId);
+      }
+    },
+    [notify, state.customers, state.merchants, triggerBirthdayPushNotification]
+  );
+
+  const updateMerchantBirthdaySettings = useCallback(
+    (merchantId: string, partial: Partial<BirthdaySettings>) => {
+      const target = state.merchants.find((m) => m.id === merchantId);
+      if (!target) return;
+      setState((prev) => ({
+        ...prev,
+        merchants: prev.merchants.map((m) =>
+          m.id === merchantId
+            ? {
+                ...m,
+                birthdaySettings: {
+                  ...m.birthdaySettings,
+                  ...partial,
+                },
+              }
+            : m
+        ),
+      }));
+      if (supabaseConnection.status === 'connected') {
+        const nextSettings = {...target.birthdaySettings, ...partial};
+        void updateCafeMerchantFieldsDb(merchantId, {
+          birthday_reward_enabled: nextSettings.enabled,
+          birthday_reward_name: nextSettings.giftLabel,
+        });
+      }
+      notify(`تم حفظ إعدادات عيد الميلاد لـ ${target.name}`, 'التغيير تفعّل فوراً للزبائن', 'success');
+    },
+    [notify, state.merchants, supabaseConnection.status]
+  );
+
+  const claimBirthdayGift = useCallback(
+    async (merchantId: string, customerId?: string) => {
+      const targetCustomer =
+        state.customers.find((c) => c.id === (customerId || activeCustomer.id)) ?? activeCustomer;
+      const merchant = state.merchants.find((m) => m.id === merchantId);
+      if (!merchant || !merchant.birthdaySettings.enabled) {
+        return {ok: false, message: 'ميزة هدية عيد الميلاد غير مفعّلة لهذا النشاط التجاري حالياً.'};
+      }
+      if (!isCustomerBirthdayToday(targetCustomer)) {
+        return {ok: false, message: 'تُتاح الهدية تلقائياً في يوم ميلادك فقط.'};
+      }
+      const {year} = getTodayMonthDay();
+      if (targetCustomer.birthdayClaimedYears?.[merchantId] === year) {
+        return {ok: false, message: 'تم استلام هدية عيد الميلاد لهذا العام مسبقاً من هذا النشاط التجاري.'};
+      }
+
+      const {date, time} = nowDateAndTime();
+      const issuedAtIso = new Date().toISOString();
+      const settings = merchant.birthdaySettings;
+      const giftDisplay =
+        settings.rewardType === 'points'
+          ? `+${settings.pointsBonus.toLocaleString('en-US')} نقطة هدية عيد ميلاد`
+          : settings.giftLabel.trim() || merchant.rewardTitle;
+
+      if (settings.rewardType === 'points') {
+        const bonus = Math.max(50, Math.round(settings.pointsBonus || 200));
+        const txNote = `هدية عيد ميلاد (${year}) من ${merchant.name}: +${bonus} نقطة`;
+
+        if (supabaseConnection.status === 'connected') {
+          const cafeUuid = resolveValidCafeUuid({
+            candidateId: merchant.id,
+            merchantName: merchant.name,
+            merchants: state.merchants,
+          });
+          const customerUuid = resolveValidCustomerUuid({
+            candidateId: targetCustomer.id,
+            customers: state.customers,
+          });
+          if (!cafeUuid || !customerUuid) {
+            const msg = !cafeUuid
+              ? 'لا يوجد نشاط تجاري مسجّل حالياً لإصدار الهدية.'
+              : 'يرجى اختيار زبون مسجّل أولاً لإصدار الهدية.';
+            notify('تعذر إصدار هدية عيد الميلاد', msg, 'warning');
+            return {ok: false, message: msg};
+          }
+
+          const [cusRes, txRes] = await Promise.all([
+            updateCustomerDb(
+              customerUuid,
+              {
+                points_balance: targetCustomer.points + bonus,
+                last_visit_at: issuedAtIso,
+              },
+              cafeUuid
+            ),
+            insertTransactionDb({
+              cafe_id: cafeUuid,
+              customer_id: customerUuid,
+              type: 'مكافأة ترحيبية',
+              points_delta: bonus,
+              note: txNote,
+            }),
+          ]);
+          if (cusRes.error || txRes.error) {
+            const msg = cusRes.error?.message || txRes.error?.message || 'تعذر حفظ هدية عيد الميلاد حالياً، يرجى المحاولة مرة أخرى.';
+            notify('فشل إصدار هدية عيد الميلاد', msg, 'warning');
+            return {ok: false, message: msg};
+          }
+        }
+
+        const newTx: LoyaltyTransaction = {
+          id: `tx-${Date.now()}`,
+          reference: makeReference(),
+          date,
+          time,
+          customerId: targetCustomer.id,
+          customerName: targetCustomer.name,
+          merchantId: merchant.id,
+          merchantName: merchant.name,
+          branch: 'هدية عيد ميلاد',
+          employeeName: 'النظام التلقائي',
+          type: 'مكافأة ترحيبية',
+          pointsDelta: bonus,
+          note: txNote,
+        };
+
+        setState((prev) => ({
+          ...prev,
+          customers: prev.customers.map((c) =>
+            c.id === targetCustomer.id
+              ? {
+                  ...c,
+                  points: c.points + bonus,
+                  lifetimePoints: c.lifetimePoints + bonus,
+                  totalSavedIqd: c.totalSavedIqd + bonus * POINT_VALUE_IQD,
+                  birthdayClaimedYears: {
+                    ...(c.birthdayClaimedYears || {}),
+                    [merchant.id]: year,
+                  },
+                }
+              : c
+          ),
+          transactions: [newTx, ...prev.transactions],
+        }));
+
+        notify(
+          `كل عام وأنت بخير! تم إضافة ${bonus.toLocaleString('en-US')} نقطة 🎉`,
+          `هدية عيد ميلادك من ${merchant.name}`,
+          'success'
+        );
+        return {
+          ok: true,
+          pointsAdded: bonus,
+          message: `مبروك! تمت إضافة ${bonus.toLocaleString('en-US')} نقطة لرصيدك كهدية عيد ميلاد من ${merchant.name}.`,
+        };
+      }
+
+      const code = makeVoucherCode(`${merchant.shortCode || 'WFR'}-BD`);
+      const expiresAt = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+      const imageUrl =
+        getPresetImageForRewardTitle(giftDisplay) || merchant.rewardImageUrl || ASSETS.coffee;
+      const voucherTitle = `هدية عيد ميلاد: ${giftDisplay}`;
+      const txNote = `إصدار قسيمة عيد ميلاد (${year}): ${giftDisplay} (${code})`;
+
+      let voucherId = `vch-bday-${Date.now()}`;
+      let resolvedCafeId = merchant.id;
+      let resolvedCustomerId = targetCustomer.id;
+      if (supabaseConnection.status === 'connected') {
+        const cafeUuid = resolveValidCafeUuid({
+          candidateId: merchant.id,
+          merchantName: merchant.name,
+          merchants: state.merchants,
+        });
+        const customerUuid = resolveValidCustomerUuid({
+          candidateId: targetCustomer.id,
+          customers: state.customers,
+        });
+        if (!cafeUuid) {
+          const msg = 'لا يوجد نشاط تجاري مسجّل حالياً لإصدار القسيمة.';
+          notify('فشل إصدار قسيمة عيد الميلاد', msg, 'warning');
+          return {ok: false, message: msg};
+        }
+        if (!customerUuid) {
+          const msg = 'يرجى اختيار زبون مسجّل أولاً لإصدار القسيمة.';
+          notify('فشل إصدار قسيمة عيد الميلاد', msg, 'warning');
+          return {ok: false, message: msg};
+        }
+        resolvedCafeId = cafeUuid;
+        resolvedCustomerId = customerUuid;
+
+        const vRes = await insertVoucherDb({
+          cafe_id: resolvedCafeId,
+          customer_id: resolvedCustomerId,
+          voucher_code: code,
+          reward_name: voucherTitle,
+          reward_image_url: imageUrl || null,
+          voucher_type: 'birthday',
+          status: 'pending',
+          issued_at: issuedAtIso,
+          redeemed_at: null,
+        });
+
+        if (vRes.error || !vRes.data) {
+          const msg = vRes.error?.message || 'تعذر حفظ قسيمة عيد الميلاد حالياً، يرجى المحاولة مرة أخرى.';
+          notify('فشل إصدار قسيمة عيد الميلاد', msg, 'warning');
+          return {ok: false, message: msg};
+        }
+        voucherId = String(vRes.data.id);
+
+        const txRes = await insertTransactionDb({
+          cafe_id: resolvedCafeId,
+          customer_id: resolvedCustomerId,
+          type: 'استبدال مكافأة',
+          points_delta: 0,
+          note: txNote,
+        });
+        if (txRes.error) {
+          notify('تم حفظ قسيمة عيد الميلاد مع تعذر تسجيل الحركة', 'يرجى تحديث الصفحة لاحقاً.', 'warning');
+        }
+      }
+
+      const newVoucher: ActiveVoucher = {
+        id: voucherId,
+        rewardId: `bday-${resolvedCafeId}-${year}`,
+        merchantId: resolvedCafeId,
+        customerId: resolvedCustomerId,
+        title: voucherTitle,
+        merchantName: merchant.name,
+        imageUrl,
+        code,
+        qrPayload: `WAFR|BIRTHDAY|${code}|${merchant.shortCode || 'WFR'}|${year}`,
+        pointsUsed: 0,
+        createdAt: `${date} ${time}`,
+        expiresAt,
+        status: 'جاهز للاستخدام',
+      };
+
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference: makeReference(),
+        date,
+        time,
+        customerId: targetCustomer.id,
+        customerName: targetCustomer.name,
+        merchantId: merchant.id,
+        merchantName: merchant.name,
+        branch: 'هدية عيد ميلاد',
+        employeeName: 'النظام التلقائي',
+        type: 'استبدال مكافأة',
+        pointsDelta: 0,
+        note: txNote,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) =>
+          c.id === targetCustomer.id
+            ? {
+                ...c,
+                birthdayClaimedYears: {
+                  ...(c.birthdayClaimedYears || {}),
+                  [merchant.id]: year,
+                },
+              }
+            : c
+        ),
+        vouchers: [newVoucher, ...prev.vouchers],
+        transactions: [newTx, ...prev.transactions],
+      }));
+
+      notify(
+        `كل عام وأنت بخير! تم إصدار هدية عيد ميلادك 🎉`,
+        `${giftDisplay} · رمز القسيمة: ${code}`,
+        'success'
+      );
+      return {
+        ok: true,
+        voucher: newVoucher,
+        message: `تم إصدار قسيمة عيد ميلادك بنجاح: ${giftDisplay}`,
+      };
+    },
+    [activeCustomer, notify, state.customers, state.merchants, supabaseConnection.status]
+  );
+
+  const sendBirthdayGreetingSimulation = useCallback(
+    (merchantId: string, customerId: string) => {
+      const merchant = state.merchants.find((m) => m.id === merchantId);
+      const customer = state.customers.find((c) => c.id === customerId);
+      if (!merchant || !customer) return {ok: false, formattedMessage: ''};
+
+      const {year} = getTodayMonthDay();
+      const {date, time} = nowDateAndTime();
+      const key = `${merchantId}:${customerId}:${year}`;
+      const formattedMessage = formatBirthdayMessage(
+        merchant.birthdaySettings.messageTemplate,
+        customer.name,
+        merchant.name
+      );
+
+      setState((prev) => ({
+        ...prev,
+        birthdayGreetingsSent: {
+          ...prev.birthdayGreetingsSent,
+          [key]: `${date} ${time}`,
+        },
+      }));
+
+      notify(
+        `تمت محاكاة إرسال تهنئة واتساب إلى ${customer.name} 🎉`,
+        `${customer.phone} · جاهزة للعرض والمطابقة`,
+        'success'
+      );
+      return {ok: true, formattedMessage};
+    },
+    [notify, state.customers, state.merchants]
+  );
+
+  const resetDemoData = useCallback(() => {
+    setState(DEFAULT_STATE);
+    void refreshFromSupabase();
+    notify('تمت إعادة مزامنة البيانات', 'تم تحديث البيانات المعروضة بنجاح', 'info');
+  }, [notify, refreshFromSupabase]);
+
+  return (
+    <WafrContext.Provider
+      value={{
+        route,
+        setRoute,
+        authUserProfile,
+        authLoading,
+        authError,
+        clearAuthError,
+        signInWithPassword,
+        signOut,
+        customerAuthProfile,
+        customerMembershipsLoading,
+        customerAuthError,
+        clearCustomerAuthError,
+        selectedCustomerCafeId,
+        setSelectedCustomerCafeId,
+        pendingQrCafeId,
+        pendingQrBranchName,
+        pendingQrConfirm,
+        confirmPendingQrMismatch,
+        cancelPendingQrMismatch,
+        qrAlerts,
+        isJoiningFromQr,
+        customerSignIn,
+        customerSignUp,
+        customerSignOut,
+        getCustomerRecordForCafe,
+        ensureCustomerRecordForCafe,
+        getCustomerVouchersForCafe,
+        getCustomerTransactionsForCafe,
+        getCustomerAllIds,
+        customers: state.customers,
+        activeCustomer,
+        setActiveCustomerId,
+        addCustomer,
+        merchants: state.merchants,
+        branchesByMerchant,
+        stampCards: state.stampCards,
+        rewards: state.rewards,
+        vouchers: state.vouchers,
+        transactions: state.transactions,
+        campaigns: state.campaigns,
+        merchantRules: state.merchantRules,
+        claimCodes: state.claimCodes,
+        birthdayGreetingsSent: state.birthdayGreetingsSent,
+        supabaseConnection,
+        cafesEmpty,
+        isSyncingSupabase,
+        refreshFromSupabase,
+        createDemoCafeInSupabase,
+        toast,
+        dismissToast,
+        notify,
+        pushPermission,
+        pushBanner,
+        dismissPushBanner,
+        birthdayFocusRequest,
+        clearBirthdayFocusRequest,
+        requestPushPermission,
+        triggerBirthdayPushNotification,
+        openBirthdayGiftFromPush,
+        updateCustomerBirthDate,
+        simulateCustomerBirthdayToday,
+        updateMerchantBirthdaySettings,
+        claimBirthdayGift,
+        sendBirthdayGreetingSimulation,
+        grantPurchasePoints,
+        addStampToCard,
+        claimStampCardReward,
+        redeemReward,
+        redeemMerchantPointsVoucher,
+        verifyVoucherCode,
+        generateClaimCodes,
+        redeemClaimCode,
+        updateMerchantStatus,
+        deleteMerchant,
+        updateMerchantDetails,
+        updateMerchantGpsSettings,
+        updateMerchantRewardRate,
+        updateMerchantRewardTitle,
+        updateMerchantRewardConfig,
+        addMerchantReward,
+        updateMerchantReward,
+        toggleMerchantRewardActive,
+        deleteMerchantReward,
+        renewMerchantSubscription,
+        addMerchant,
+        updateMerchantRules,
+        addCampaign,
+        resetDemoData,
+      }}
+    >
+      {children}
+    </WafrContext.Provider>
+  );
+}
+
+export function useWafr() {
+  const ctx = useContext(WafrContext);
+  if (!ctx) throw new Error('useWafr must be used within WafrProvider');
+  return ctx;
+}
