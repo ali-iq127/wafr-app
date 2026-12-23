@@ -47,6 +47,21 @@ export const SUPABASE_URL = normalizeSupabaseUrl(
   FALLBACK_SUPABASE_URL
 );
 
+export const SUPABASE_HOST = (() => {
+  try {
+    return new URL(SUPABASE_URL).hostname;
+  } catch {
+    return SUPABASE_URL;
+  }
+})();
+
+declare const __WAFR_BUILD_ID__: string | undefined;
+
+export const WAFR_BUILD_ID: string =
+  typeof __WAFR_BUILD_ID__ === 'string' && __WAFR_BUILD_ID__.trim()
+    ? __WAFR_BUILD_ID__.trim()
+    : 'dev-local';
+
 export const SUPABASE_PUBLISHABLE_KEY = normalizeSupabaseKey(
   import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
   FALLBACK_SUPABASE_PUBLISHABLE_KEY

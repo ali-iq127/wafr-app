@@ -5,7 +5,11 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const buildId = `build-${new Date().toISOString().slice(0, 16).replace('T', ' ')}Z`;
   return {
+    define: {
+      __WAFR_BUILD_ID__: JSON.stringify(buildId),
+    },
     plugins: [
       react(),
       tailwindcss(),

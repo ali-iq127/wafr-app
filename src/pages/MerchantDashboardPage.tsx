@@ -1,7 +1,6 @@
-import React, {useEffect, useState} from 'react';
+import React, {useState} from 'react';
 import {
   AlertCircle,
-  Check,
   CreditCard,
   Gift,
   Lock,
@@ -15,7 +14,6 @@ import {useWafr} from '../context/WafrContext';
 import {
   MERCHANT_DAILY_SERIES,
   POINT_VALUE_IQD,
-  REWARD_TITLE_PRESETS,
   SUBSCRIPTION_PLANS,
   VOUCHER_TARGET_POINTS,
   VOUCHER_VALUE_IQD,
@@ -50,7 +48,6 @@ export function MerchantDashboardPage() {
     campaigns,
     merchantRules,
     updateMerchantRules,
-    updateMerchantRewardConfig,
     addMerchantReward,
     addCampaign,
     renewMerchantSubscription,
@@ -89,12 +86,6 @@ export function MerchantDashboardPage() {
   const activePlan = activeMerchant ? getPlanById(activeMerchant.planId) : SUBSCRIPTION_PLANS[0];
   const isExpiredView = previewExpired || activeMerchant?.status === 'منتهي الاشتراك';
 
-  const [rewardDraft, setRewardDraft] = useState(activeMerchant?.rewardTitle || 'قهوة مجانية ☕');
-  const [rewardImageDraft, setRewardImageDraft] = useState(activeMerchant?.rewardImageUrl || '');
-  const [rewardImageCustomDraft, setRewardImageCustomDraft] = useState(
-    Boolean(activeMerchant?.rewardImageIsCustom)
-  );
-
   // New Reward modal state
   const [newRewardModalOpen, setNewRewardModalOpen] = useState(false);
   const [newRewardTitle, setNewRewardTitle] = useState('');
@@ -106,18 +97,6 @@ export function MerchantDashboardPage() {
   const [newRewardImageCustom, setNewRewardImageCustom] = useState(false);
   const [newRewardSubmitting, setNewRewardSubmitting] = useState(false);
   const [newRewardError, setNewRewardError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!activeMerchant) return;
-    setRewardDraft(activeMerchant.rewardTitle);
-    setRewardImageDraft(activeMerchant.rewardImageUrl || '');
-    setRewardImageCustomDraft(Boolean(activeMerchant.rewardImageIsCustom));
-  }, [
-    activeMerchant?.id,
-    activeMerchant?.rewardTitle,
-    activeMerchant?.rewardImageUrl,
-    activeMerchant?.rewardImageIsCustom,
-  ]);
 
   if (!activeMerchant) {
     return (
@@ -142,28 +121,6 @@ export function MerchantDashboardPage() {
       </div>
     );
   }
-
-  const handleSaveRewardTitle = (e: React.FormEvent) => {
-    e.preventDefault();
-    updateMerchantRewardConfig(activeMerchant.id, {
-      rewardTitle: rewardDraft,
-      rewardImageUrl: rewardImageDraft,
-      rewardImageIsCustom: rewardImageCustomDraft,
-    });
-  };
-
-  const handleSelectRewardPreset = (preset: string) => {
-    const autoImg = !rewardImageCustomDraft
-      ? getPresetImageForRewardTitle(preset) ?? rewardImageDraft
-      : rewardImageDraft;
-    setRewardDraft(preset);
-    setRewardImageDraft(autoImg);
-    updateMerchantRewardConfig(activeMerchant.id, {
-      rewardTitle: preset,
-      rewardImageUrl: autoImg,
-      rewardImageIsCustom: rewardImageCustomDraft,
-    });
-  };
 
   const handleCreateNewReward = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -632,121 +589,7 @@ export function MerchantDashboardPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <form
-                onSubmit={handleSaveRewardTitle}
-                className="lg:col-span-7 flex flex-col gap-5"
-              >
-                <div>
-                  <label
-                    htmlFor="merchant-reward-title"
-                    className="block text-xs font-semibold text-[#071022] mb-2"
-                  >
-                    اسم المكافأة الحالية ({activeMerchant.name})
-                  </label>
-                  <div className="flex flex-col sm:flex-row gap-2.5">
-                    <input
-                      id="merchant-reward-title"
-                      type="text"
-                      value={rewardDraft}
-                      onChange={(e) => setRewardDraft(e.target.value)}
-                      placeholder="مثال: قهوة مجانية، أركيلة مجانية، خصم 5,000 د.ع"
-                      className="flex-1 h-12 px-4 rounded-xl border border-slate-200 bg-[#F8FAFC] focus:bg-white focus:border-[#1D63ED] text-sm font-medium text-[#071022] outline-none"
-                    />
-                    <button
-                      type="submit"
-                      className="h-12 px-6 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      حفظ المكافأة
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-2.5">
-                  <p className="text-xs font-semibold text-slate-500">
-                    اقتراحات سريعة للمكافآت (اضغط للتطبيق فوراً):
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    {REWARD_TITLE_PRESETS.map((preset) => {
-                      const isSelected = activeMerchant.rewardTitle === preset;
-                      return (
-                        <button
-                          key={preset}
-                          type="button"
-                          onClick={() => handleSelectRewardPreset(preset)}
-                          className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
-                            isSelected
-                              ? 'bg-[#071022] border-[#071022] text-white'
-                              : 'bg-white border-slate-200 text-[#071022] hover:border-[#1D63ED] hover:bg-[#F4F7FB]'
-                          }`}
-                        >
-                          {isSelected && <Check className="w-3.5 h-3.5 text-[#7EA9FB]" />}
-                          <span>{preset}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="pt-4 border-t border-slate-100 space-y-2">
-                  <p className="text-xs font-bold text-[#071022]">صورة المكافأة</p>
-                  <RewardImagePicker
-                    imageUrl={rewardImageDraft}
-                    isCustom={rewardImageCustomDraft}
-                    previewTitle={rewardDraft || activeMerchant.rewardTitle}
-                    onChange={(nextUrl, custom) => {
-                      setRewardImageDraft(nextUrl);
-                      setRewardImageCustomDraft(custom);
-                    }}
-                    onPresetClick={(preset) => {
-                      setRewardImageDraft(preset.imageUrl);
-                      setRewardImageCustomDraft(false);
-                    }}
-                    defaultImageUrl=""
-                  />
-                </div>
-              </form>
-
-              {/* Live Preview Card (Updates BEFORE Saving) */}
-              <div className="lg:col-span-5 rounded-2xl bg-[#071022] text-white overflow-hidden border border-[#071022]">
-                <div className="aspect-[16/10] w-full bg-[#0B1730] overflow-hidden relative">
-                  <SafeImage
-                    src={rewardImageDraft}
-                    alt={rewardDraft || activeMerchant.rewardTitle}
-                    fallbackLabel={rewardDraft || activeMerchant.rewardTitle}
-                    fallbackIcon="gift"
-                    className="w-full h-full object-cover"
-                  />
-                  {rewardImageDraft !== (activeMerchant.rewardImageUrl || '') && (
-                    <span className="absolute top-3 right-3 px-2.5 py-1 rounded-lg bg-[#071022]/85 text-[#7EA9FB] text-[11px] font-semibold backdrop-blur-xs">
-                      معاينة قبل الحفظ
-                    </span>
-                  )}
-                </div>
-
-                <div className="p-5 space-y-4">
-                  <div className="space-y-1.5">
-                    <p className="text-xs text-[#7EA9FB] font-medium">
-                      معاينة ما يظهر لزبائن {activeMerchant.name}
-                    </p>
-                    <p className="text-xl font-bold leading-snug">
-                      {rewardDraft || activeMerchant.rewardTitle}
-                    </p>
-                    <p className="text-xs text-slate-300 tabular-nums">
-                      الهدف القادم: {rewardDraft || activeMerchant.rewardTitle} عند{' '}
-                      {VOUCHER_TARGET_POINTS.toLocaleString('en-US')} نقطة
-                    </p>
-                  </div>
-
-                  <div className="pt-3 border-t border-white/15 flex items-center justify-between gap-2 text-xs">
-                    <span className="text-slate-300">تظهر بنفس الاسم والصورة في</span>
-                    <span className="font-semibold text-white">المحفظة · القسيمة · الكاشير</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Multi-Reward Catalog (Points & Voucher/Stamps) Isolated to Active Business */}
+            {/* Unified Rewards Management (Primary Reward + Multi-Reward Catalog) */}
             <MerchantRewardsCatalogSection merchant={activeMerchant} />
           </section>
 

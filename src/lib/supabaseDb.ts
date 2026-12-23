@@ -19,7 +19,15 @@ import {
   IRAQI_GOVERNORATES,
   getPresetImageForRewardTitle,
 } from '../data/demoData';
-import {SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL, supabase, SupabaseConnectionState, nowTimeShort} from './supabase';
+import {
+  SUPABASE_HOST,
+  SUPABASE_PUBLISHABLE_KEY,
+  SUPABASE_URL,
+  WAFR_BUILD_ID,
+  supabase,
+  SupabaseConnectionState,
+  nowTimeShort,
+} from './supabase';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CUSTOMER_ALIAS_DOMAIN = 'customer.wafr.iq';
@@ -668,6 +676,7 @@ export interface HydratedSupabaseData {
 }
 
 let rewardsTableAvailable: boolean | null = null;
+let rewardsTableWritable: boolean | null = null;
 const missingRewardColumns = new Set<string>();
 let cafesColumnsCache: Set<string> | null = null;
 const missingCafeColumns = new Set<string>();
@@ -1651,6 +1660,7 @@ export function getRewardBusinessId(
     record.business_id,
     record.merchantId,
     record.cafe_id,
+    record.cafeId,
     record.merchant_id,
   ];
   for (const candidate of candidates) {
@@ -1699,12 +1709,29 @@ export interface UnifiedCafeRewardsResult {
   mergedEntries: MergedRewardEntry[];
   mergedRewards: RewardItem[];
   unifiedRewards: RewardItem[];
+  unifiedAllRewards: RewardItem[];
   sourceById: Record<string, RewardSourceTag>;
   catalogCount: number;
   primaryCount: number;
   mergedCount: number;
+  droppedCafeMismatch: number;
+  droppedInactive: number;
+  droppedDuplicate: number;
   primaryGoalReward: RewardItem | null;
   hasMerchantPrimaryGoal: boolean;
+}
+
+export function normalizeRewardTitleForDedupe(raw?: string | null): string {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
@@ -1712,7 +1739,7 @@ export interface UnifiedCafeRewardsResult {
  * the "المكافآت و QR" tab, and the "مكافآت وقسائم" screen.
  * - Never drops a reward due to empty/null or non-matching branchId as long as business matches and isActive !== false.
  * - Never lets the business primary reward replace or block the multi-reward catalog.
- * - Merges catalog + primary strictly deduplicated by `id` ONLY, tagging each entry with its source.
+ * - Merges catalog + primary deduplicated by `id` OR normalized `title`, tracking drop counts transparently.
  */
 export function getUnifiedCafeRewards(
   allRewards: RewardItem[],
@@ -1724,48 +1751,121 @@ export function getUnifiedCafeRewards(
   const matchedBusinessRewards = safeAll.filter((r) =>
     rewardBelongsToCafe(r, cafe.id, cafe.name)
   );
+  const droppedCafeMismatch = Math.max(0, rawCount - matchedBusinessRewards.length);
   const activeRewards = matchedBusinessRewards.filter(isRewardActive);
+  const droppedInactive = Math.max(0, matchedBusinessRewards.length - activeRewards.length);
 
-  // Deduplicate strictly by id ONLY (never by title, category, or branchId)
-  const mergedById = new Map<string, MergedRewardEntry>();
-  const catalogRewards: RewardItem[] = [];
-  activeRewards.forEach((reward) => {
-    const idKey = String(reward.id || '').trim().toLowerCase();
-    if (!idKey || mergedById.has(idKey)) return;
-    mergedById.set(idKey, {reward, source: 'catalog'});
-    catalogRewards.push(reward);
+  const primaryId = `primary-goal:${cafe.id}`;
+  const primaryTitle = String(cafe.rewardTitle || '').trim();
+  const primaryTitleKey = normalizeRewardTitleForDedupe(primaryTitle);
+
+  // Normalize all explicit primary records (supports MULTIPLE primary rewards per business!)
+  const hasExplicitPrimaryFlag = matchedBusinessRewards.some(
+    (r) =>
+      r.isPrimary === true ||
+      String(r.id || '').trim().toLowerCase() === primaryId.toLowerCase()
+  );
+
+  const normalizedBusinessRewards: RewardItem[] = matchedBusinessRewards.map((r) => {
+    const idLower = String(r.id || '').trim().toLowerCase();
+    const isLegacyTitleMatch =
+      !hasExplicitPrimaryFlag &&
+      Boolean(primaryTitleKey) &&
+      normalizeRewardTitleForDedupe(r.title) === primaryTitleKey;
+    const markedPrimary = r.isPrimary === true || idLower === primaryId.toLowerCase() || isLegacyTitleMatch;
+    if (!markedPrimary) return r;
+    return {
+      ...r,
+      isPrimary: true,
+      imageUrl: r.imageUrl || cafe.rewardImageUrl,
+    };
   });
 
-  const primaryTitle = String(cafe.rewardTitle || '').trim();
-  const hasMerchantPrimaryGoal = primaryTitle.length > 0;
-  const primaryId = `primary-goal:${cafe.id}`;
-  const primaryReward: RewardItem | null = hasMerchantPrimaryGoal
-    ? {
-        id: primaryId,
-        merchantId: cafe.id,
-        businessId: cafe.id,
-        branchId: null,
-        merchantName: cafe.name,
-        title: primaryTitle,
-        description: `مكافأتك الأساسية داخل ${cafe.name} عند جمع ${primaryTargetPoints.toLocaleString('en-US')} نقطة.`,
-        category: 'أخرى',
-        rewardMode: 'points',
-        pointsCost: primaryTargetPoints,
-        valueIqd: 5000,
-        stockLeft: 99,
-        validDays: 30,
-        isActive: true,
-        imageUrl: cafe.rewardImageUrl,
-      }
-    : null;
+  // Synthesize legacy primary reward ONLY when cafes.reward_name is non-empty
+  // and no persisted reward is marked primary or matches its title.
+  const explicitPrimaryMatches = normalizedBusinessRewards.filter((r) => r.isPrimary === true);
+  const synthesizedPrimary: RewardItem | null =
+    explicitPrimaryMatches.length === 0 && primaryTitle.length > 0
+      ? {
+          id: primaryId,
+          merchantId: cafe.id,
+          businessId: cafe.id,
+          branchId: null,
+          merchantName: cafe.name,
+          title: primaryTitle,
+          description: `مكافأتك الأساسية داخل ${cafe.name} عند جمع ${primaryTargetPoints.toLocaleString('en-US')} نقطة.`,
+          category: 'أخرى',
+          rewardMode: 'points',
+          pointsCost: primaryTargetPoints,
+          valueIqd: 5000,
+          stockLeft: 99,
+          validDays: 30,
+          isActive: true,
+          isPrimary: true,
+          imageUrl: cafe.rewardImageUrl,
+        }
+      : null;
 
-  // Include primary reward in merged list ONLY if its id is not already present (never replaces catalog items)
-  if (primaryReward) {
-    const primaryIdKey = primaryReward.id.trim().toLowerCase();
-    if (!mergedById.has(primaryIdKey)) {
-      mergedById.set(primaryIdKey, {reward: primaryReward, source: 'primary'});
+  const allPrimaryRewards = synthesizedPrimary
+    ? [synthesizedPrimary, ...explicitPrimaryMatches]
+    : explicitPrimaryMatches;
+  const primaryReward: RewardItem | null = allPrimaryRewards[0] ?? null;
+  const hasMerchantPrimaryGoal = allPrimaryRewards.length > 0;
+
+  // Build unified ALL rewards list for merchant/admin management (keeps inactive items visible, all primaries first)
+  const allMergedById = new Map<string, RewardItem>();
+  const allSeenTitles = new Set<string>();
+  const appendToAll = (reward: RewardItem) => {
+    const idKey = String(reward.id || '').trim().toLowerCase();
+    const titleKey = normalizeRewardTitleForDedupe(reward.title);
+    if (!idKey) return;
+    if (allMergedById.has(idKey) || (titleKey && allSeenTitles.has(titleKey))) return;
+    allMergedById.set(idKey, reward);
+    if (titleKey) allSeenTitles.add(titleKey);
+  };
+  allPrimaryRewards.forEach(appendToAll);
+  normalizedBusinessRewards.forEach(appendToAll);
+  const unifiedAllRewards = Array.from(allMergedById.values());
+
+  // Build active customer-facing unified list (ALL active primaries first, then active catalog rewards)
+  const mergedById = new Map<string, MergedRewardEntry>();
+  const seenTitles = new Set<string>();
+  const catalogRewards: RewardItem[] = [];
+  let droppedDuplicate = 0;
+
+  allPrimaryRewards.filter(isRewardActive).forEach((reward) => {
+    const idKey = String(reward.id || '').trim().toLowerCase();
+    const titleKey = normalizeRewardTitleForDedupe(reward.title);
+    if (!idKey) {
+      droppedDuplicate += 1;
+      return;
     }
-  }
+    if (mergedById.has(idKey) || (titleKey && seenTitles.has(titleKey))) {
+      droppedDuplicate += 1;
+      return;
+    }
+    mergedById.set(idKey, {reward, source: 'primary'});
+    if (titleKey) seenTitles.add(titleKey);
+  });
+
+  normalizedBusinessRewards.filter(isRewardActive).forEach((reward) => {
+    const idKey = String(reward.id || '').trim().toLowerCase();
+    const titleKey = normalizeRewardTitleForDedupe(reward.title);
+    if (!idKey) {
+      droppedDuplicate += 1;
+      return;
+    }
+    if (mergedById.has(idKey) || (titleKey && seenTitles.has(titleKey))) {
+      if (!reward.isPrimary) {
+        droppedDuplicate += 1;
+      }
+      return;
+    }
+    const source: RewardSourceTag = reward.isPrimary ? 'primary' : 'catalog';
+    mergedById.set(idKey, {reward, source});
+    if (titleKey) seenTitles.add(titleKey);
+    if (source === 'catalog') catalogRewards.push(reward);
+  });
 
   const mergedEntries = Array.from(mergedById.values());
   const mergedRewards = mergedEntries.map((entry) => entry.reward);
@@ -1774,14 +1874,15 @@ export function getUnifiedCafeRewards(
   let primaryCount = 0;
   mergedEntries.forEach(({reward, source}) => {
     sourceById[reward.id] = source;
-    if (source === 'catalog') catalogCount += 1;
-    else primaryCount += 1;
+    if (source === 'primary' || reward.isPrimary) primaryCount += 1;
+    else catalogCount += 1;
   });
 
-  // Keep "الهدف القادم" strictly separated from the full catalog list
+  // Loyalty pass progress goal tracks the first active primary reward, falling back to first active points reward
   const primaryGoalReward: RewardItem | null =
-    primaryReward ??
-    catalogRewards.find((r) => (r.rewardMode || 'points') === 'points') ??
+    mergedRewards.find((r) => r.isPrimary === true && (r.rewardMode || 'points') === 'points') ??
+    mergedRewards.find((r) => r.isPrimary === true) ??
+    mergedRewards.find((r) => (r.rewardMode || 'points') === 'points') ??
     null;
 
   return {
@@ -1793,10 +1894,14 @@ export function getUnifiedCafeRewards(
     mergedEntries,
     mergedRewards,
     unifiedRewards: mergedRewards,
+    unifiedAllRewards,
     sourceById,
     catalogCount,
     primaryCount,
     mergedCount: mergedEntries.length,
+    droppedCafeMismatch,
+    droppedInactive,
+    droppedDuplicate,
     primaryGoalReward,
     hasMerchantPrimaryGoal,
   };
@@ -1826,29 +1931,51 @@ export function normalizeRewardItem(
   if (!merchantId) return null;
 
   const merchant = merchantsById?.get(merchantId);
-  const title = String(row.title ?? row.name ?? '').trim() || 'مكافأة خاصة';
+  const title =
+    String(row.title ?? row.name ?? row.reward_title ?? row.reward_name ?? '').trim() ||
+    'مكافأة خاصة';
   const mode = normalizeRewardMode(
-    String(row.rewardMode ?? row.reward_mode ?? row.reward_type ?? 'points')
+    String(row.rewardMode ?? row.reward_mode ?? row.reward_type ?? row.type ?? 'points')
   );
-  const rawPoints = normalizePositiveInt(row.pointsCost ?? row.points_cost, 0);
-  const rawStamps = normalizePositiveInt(row.stampsCost ?? row.stamps_cost, 0);
+  const rawPoints = normalizePositiveInt(
+    row.pointsCost ?? row.points_cost ?? row.points ?? row.required_points,
+    0
+  );
+  const rawStamps = normalizePositiveInt(
+    row.stampsCost ?? row.stamps_cost ?? row.stamps ?? row.required_stamps,
+    0
+  );
   const rawBranch = row.branchId ?? row.branch_id;
   const branchId =
     typeof rawBranch === 'string' && rawBranch.trim() ? rawBranch.trim() : null;
-  const rawIsActive = row.isActive !== undefined ? row.isActive : row.is_active;
+  const rawIsActive =
+    row.isActive !== undefined
+      ? row.isActive
+      : row.is_active !== undefined
+        ? row.is_active
+        : row.active !== undefined
+          ? row.active
+          : row.enabled;
   const rawVoucherLabel = row.voucherLabel ?? row.voucher_label;
-  const rawImage = row.imageUrl ?? row.image_url;
+  const rawImage = row.imageUrl ?? row.image_url ?? row.image;
   const imageUrl =
     typeof rawImage === 'string' && rawImage.trim()
       ? rawImage.trim()
       : getPresetImageForRewardTitle(title) || undefined;
-  const rawStock = normalizePositiveInt(row.stockLeft ?? row.stock_left, 99);
+  const rawStock = normalizePositiveInt(row.stockLeft ?? row.stock_left ?? row.stock, 99);
   const rawValidDays = normalizePositiveInt(row.validDays ?? row.valid_days, 30);
-  const rawValueIqd = normalizePositiveInt(row.valueIqd ?? row.value_iqd, 5000);
-  const rawDesc = String(row.description ?? '').trim();
+  const rawValueIqd = normalizePositiveInt(row.valueIqd ?? row.value_iqd ?? row.value, 5000);
+  const rawDesc = String(row.description ?? row.desc ?? '').trim();
+
+  const rawIsPrimary = row.isPrimary ?? row.is_primary;
+  const resolvedId = String(row.id || `rew-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const isPrimary =
+    rawIsPrimary === true ||
+    rawIsPrimary === 'true' ||
+    resolvedId.toLowerCase().startsWith('primary-goal:');
 
   return {
-    id: String(row.id || `rew-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
+    id: resolvedId,
     merchantId,
     businessId: merchantId,
     branchId,
@@ -1868,6 +1995,7 @@ export function normalizeRewardItem(
     stockLeft: rawStock,
     validDays: rawValidDays,
     isActive: normalizeBooleanDefaultTrue(rawIsActive),
+    isPrimary: isPrimary ? true : undefined,
     imageUrl,
   };
 }
@@ -1958,9 +2086,31 @@ export function removeRewardsLocalCache(cafeId: string): void {
   }
 }
 
+export interface RewardsFetchDiagnostics {
+  buildId: string;
+  supabaseHost: string;
+  sessionEmail: string;
+  sessionMode: 'authenticated' | 'anon';
+  tableStatus?: number;
+  tableRawCount: number;
+  tableMatchedCount: number;
+  tableDroppedCafeMismatch: number;
+  tableError?: string;
+  anonRetryUsed: boolean;
+  anonTableRawCount?: number;
+  catalogStatus?: number;
+  catalogShapeByCafe: Record<string, string>;
+  catalogRowsMatched: number;
+  catalogError?: string;
+  cacheFallbackUsed: boolean;
+  serverAuthoritative: boolean;
+  fetchedAt: string;
+}
+
 export interface FetchRewardsResult {
   rewards: RewardItem[];
   authoritativeCafeIds: string[];
+  serverCheckedCafeIds: string[];
   remoteSucceeded: boolean;
   tableRowsMatched: number;
   jsonRowsMatched: number;
@@ -1968,6 +2118,26 @@ export interface FetchRewardsResult {
   tableError?: string;
   jsonError?: string;
   httpStatus?: number;
+  diagnostics?: RewardsFetchDiagnostics;
+}
+
+function describeRewardsCatalogShape(raw: unknown): string {
+  if (raw === null) return 'null';
+  if (raw === undefined) return 'undefined';
+  if (Array.isArray(raw)) return `array(${raw.length})`;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return 'string(empty)';
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) return `string(array:${parsed.length})`;
+      return `string(${typeof parsed})`;
+    } catch {
+      return `string(invalid-json:${trimmed.length})`;
+    }
+  }
+  if (typeof raw === 'object') return `object(${Object.keys(raw as Record<string, unknown>).length})`;
+  return typeof raw;
 }
 
 function formatSupabaseOrHttpError(
@@ -2044,10 +2214,12 @@ export async function fetchRewardsForPublicCafesDb(
   const uniqueIds = Array.from(
     new Set(cafeIds.map((id) => String(id || '').trim()).filter(Boolean))
   );
+  const fetchedAt = nowTimeShort();
   if (uniqueIds.length === 0) {
     return {
       rewards: [],
       authoritativeCafeIds: [],
+      serverCheckedCafeIds: [],
       remoteSucceeded: false,
       tableRowsMatched: 0,
       jsonRowsMatched: 0,
@@ -2062,15 +2234,40 @@ export async function fetchRewardsForPublicCafesDb(
     missingCafeColumns.delete('rewards_catalog');
   }
 
+  let sessionEmail = 'anon';
+  let sessionMode: 'authenticated' | 'anon' = 'anon';
+  let activeAccessToken: string | null = null;
+  try {
+    const {data: sess} = await supabase.auth.getSession();
+    if (sess?.session?.access_token) {
+      activeAccessToken = sess.session.access_token;
+      sessionMode = 'authenticated';
+      sessionEmail = sess.session.user?.email?.trim().toLowerCase() || 'authenticated';
+    }
+  } catch {
+    sessionMode = 'anon';
+    sessionEmail = 'anon';
+  }
+
   const validUuids = uniqueIds.filter(isValidUuid);
   const validUuidSet = new Set(validUuids.map((id) => id.toLowerCase()));
   const byId = new Map<string, RewardItem>();
+  const seenTitlesByCafe = new Map<string, Set<string>>();
   const remoteRewardsByCafe = new Map<string, RewardItem[]>();
   const authoritativeCafeSet = new Set<string>();
+  const serverCheckedCafeSet = new Set<string>();
+  const catalogShapeByCafe: Record<string, string> = {};
   let tableReadSucceeded = false;
   let jsonReadSucceeded = false;
+  let tableStatus: number | undefined;
+  let catalogStatus: number | undefined;
+  let tableRawCount = 0;
   let tableRowsMatched = 0;
+  let tableDroppedCafeMismatch = 0;
   let jsonRowsMatched = 0;
+  let anonRetryUsed = false;
+  let anonTableRawCount: number | undefined;
+  let cacheFallbackUsed = false;
   let tableError: string | undefined;
   let jsonError: string | undefined;
   let tableSchemaError: string | undefined;
@@ -2078,35 +2275,52 @@ export async function fetchRewardsForPublicCafesDb(
   let httpStatus: number | undefined;
 
   const pushRemoteReward = (item: RewardItem) => {
-    byId.set(item.id, item);
-    const key = normalizeEntityId(item.businessId || item.merchantId);
-    if (!key) return;
-    const list = remoteRewardsByCafe.get(key) || [];
-    if (!list.some((existing) => existing.id === item.id)) {
+    const idKey = String(item.id || '').trim().toLowerCase();
+    const cafeKey = normalizeEntityId(item.businessId || item.merchantId);
+    const titleKey = normalizeRewardTitleForDedupe(item.title);
+    if (!idKey || byId.has(idKey)) return;
+    if (cafeKey && titleKey) {
+      const seenSet = seenTitlesByCafe.get(cafeKey) || new Set<string>();
+      if (seenSet.has(titleKey)) return;
+      seenSet.add(titleKey);
+      seenTitlesByCafe.set(cafeKey, seenSet);
+    }
+    byId.set(idKey, item);
+    if (!cafeKey) return;
+    const list = remoteRewardsByCafe.get(cafeKey) || [];
+    if (!list.some((existing) => existing.id.trim().toLowerCase() === idKey)) {
       list.push(item);
-      remoteRewardsByCafe.set(key, list);
+      remoteRewardsByCafe.set(cafeKey, list);
     }
   };
 
   const ingestTableRows = (rows: DbRewardRow[]) => {
+    tableRawCount = rows.length;
     rows.forEach((row) => {
       const record = row as unknown as Record<string, unknown>;
       const candidateKeys = [
         record.business_id,
         record.businessId,
         record.cafe_id,
+        record.cafeId,
         record.merchant_id,
         record.merchantId,
       ]
         .map((val) => normalizeEntityId(val))
         .filter(Boolean);
       const matchedKey = candidateKeys.find((k) => validUuidSet.has(k));
-      if (!matchedKey) return;
+      if (!matchedKey) {
+        tableDroppedCafeMismatch += 1;
+        return;
+      }
 
       const canonicalCafeId =
         uniqueIds.find((id) => normalizeEntityId(id) === matchedKey) || matchedKey;
       const normalized = normalizeRewardItem(row, canonicalCafeId, merchantsById);
-      if (!normalized) return;
+      if (!normalized) {
+        tableDroppedCafeMismatch += 1;
+        return;
+      }
 
       const syncedReward: RewardItem = {
         ...normalized,
@@ -2115,6 +2329,7 @@ export async function fetchRewardsForPublicCafesDb(
       };
       pushRemoteReward(syncedReward);
       authoritativeCafeSet.add(matchedKey);
+      serverCheckedCafeSet.add(matchedKey);
       tableRowsMatched += 1;
     });
   };
@@ -2123,6 +2338,8 @@ export async function fetchRewardsForPublicCafesDb(
     rows.forEach((row) => {
       const cafeId = String(row.id || '').trim();
       const bizKey = normalizeEntityId(cafeId);
+      catalogShapeByCafe[cafeId] = describeRewardsCatalogShape(row.rewards_catalog);
+      serverCheckedCafeSet.add(bizKey);
       const parsed = parseRewardsJson(row.rewards_catalog, cafeId, merchantsById);
       if (parsed.length > 0) {
         authoritativeCafeSet.add(bizKey);
@@ -2133,9 +2350,7 @@ export async function fetchRewardsForPublicCafesDb(
             merchantId: cafeId,
             businessId: cafeId,
           };
-          if (!byId.has(syncedItem.id)) {
-            pushRemoteReward(syncedItem);
-          }
+          pushRemoteReward(syncedItem);
         });
       }
     });
@@ -2150,6 +2365,9 @@ export async function fetchRewardsForPublicCafesDb(
         ? Promise.resolve({data: null, error: null, status: undefined})
         : supabase.from('cafes').select('id, rewards_catalog').in('id', validUuids),
     ]);
+
+    if (typeof tableRes.status === 'number') tableStatus = tableRes.status;
+    if (typeof jsonRes.status === 'number') catalogStatus = jsonRes.status;
 
     if (rewardsTableAvailable !== false && !tableRes.error && Array.isArray(tableRes.data)) {
       rewardsTableAvailable = true;
@@ -2190,39 +2408,48 @@ export async function fetchRewardsForPublicCafesDb(
       jsonSchemaError = 'HTTP 400 — 42703 — العمود cafes.rewards_catalog غير موجود في قاعدة البيانات.';
     }
 
+    // If an authenticated customer JWT returned 0 rows cleanly on public.rewards, double-check anon key once to detect RLS role mismatch
+    if (sessionMode === 'authenticated' && tableReadSucceeded && tableRawCount === 0) {
+      anonRetryUsed = true;
+      const anonCheck = await fetchRestJsonSafe('rewards?select=*', null);
+      if (Array.isArray(anonCheck.data)) {
+        anonTableRawCount = anonCheck.data.length;
+        if (anonCheck.data.length > 0) {
+          ingestTableRows(anonCheck.data as DbRewardRow[]);
+        }
+      }
+    }
+
     // Safe fallback for mobile browsers when SDK call errored (skip pure missing-table/column errors)
     const shouldRetryViaRest =
       (Boolean(tableError) && !tableReadSucceeded) || (Boolean(jsonError) && !jsonReadSucceeded);
     if (shouldRetryViaRest) {
-      let activeToken: string | null = null;
-      try {
-        const {data: sess} = await supabase.auth.getSession();
-        if (sess?.session?.access_token) {
-          const isAuthErr = /401|JWT|PGRST301/i.test(`${tableError || ''} ${jsonError || ''}`);
-          if (isAuthErr) {
-            const refreshed = await supabase.auth.refreshSession();
-            activeToken = refreshed.data?.session?.access_token ?? null;
-          } else {
-            activeToken = sess.session.access_token;
-          }
+      let activeToken = activeAccessToken;
+      if (activeToken && /401|JWT|PGRST301/i.test(`${tableError || ''} ${jsonError || ''}`)) {
+        try {
+          const refreshed = await supabase.auth.refreshSession();
+          activeToken = refreshed.data?.session?.access_token ?? null;
+        } catch {
+          activeToken = null;
         }
-      } catch {
-        activeToken = null;
       }
 
       if (tableError && !tableReadSucceeded) {
         const restTable = await fetchRestJsonSafe('rewards?select=*', activeToken);
+        if (restTable.status) tableStatus = restTable.status;
         if (Array.isArray(restTable.data)) {
           tableReadSucceeded = true;
           tableError = undefined;
           rewardsTableAvailable = true;
           ingestTableRows(restTable.data as DbRewardRow[]);
         } else if (restTable.error) {
-          // Retry once anonymously with publishable key in case an expired/restricted user JWT blocked public read
+          anonRetryUsed = true;
           const anonTable = activeToken
             ? await fetchRestJsonSafe('rewards?select=*', null)
             : restTable;
+          if (anonTable.status) tableStatus = anonTable.status;
           if (Array.isArray(anonTable.data)) {
+            anonTableRawCount = anonTable.data.length;
             tableReadSucceeded = true;
             tableError = undefined;
             rewardsTableAvailable = true;
@@ -2240,14 +2467,17 @@ export async function fetchRewardsForPublicCafesDb(
           `cafes?select=id,rewards_catalog&id=in.${inClause}`,
           activeToken
         );
+        if (restJson.status) catalogStatus = restJson.status;
         if (Array.isArray(restJson.data)) {
           jsonReadSucceeded = true;
           jsonError = undefined;
           ingestJsonRows(restJson.data as Array<{id: string; rewards_catalog?: unknown}>);
         } else if (restJson.error) {
+          anonRetryUsed = true;
           const anonJson = activeToken
             ? await fetchRestJsonSafe(`cafes?select=id,rewards_catalog&id=in.${inClause}`, null)
             : restJson;
+          if (anonJson.status) catalogStatus = anonJson.status;
           if (Array.isArray(anonJson.data)) {
             jsonReadSucceeded = true;
             jsonError = undefined;
@@ -2261,25 +2491,41 @@ export async function fetchRewardsForPublicCafesDb(
     }
   }
 
-  // Only overwrite local cache AFTER fresh remote data actually arrived for that business
+  // Server-authoritative cache sync: overwrite local cache ONLY when server returned valid rows cleanly
   remoteRewardsByCafe.forEach((items, bizKey) => {
     const matchedCafeId = uniqueIds.find((id) => normalizeEntityId(id) === bizKey) || bizKey;
     saveRewardsLocalCache(matchedCafeId, items);
   });
 
-  // Fall back to local cache for businesses that had no authoritative remote data
-  uniqueIds.forEach((cafeId) => {
-    const bizKey = normalizeEntityId(cafeId);
-    if (authoritativeCafeSet.has(bizKey)) {
-      return;
-    }
-    const cached = readRewardsLocalCache(cafeId, merchantsById);
-    cached.forEach((item) => {
-      if (!byId.has(item.id)) {
-        byId.set(item.id, item);
+  // If BOTH remote sources responded cleanly with 0 rows for a cafe on bypassCache, treat server as authoritative (do NOT serve stale conflicting local cache)
+  const bothRemoteHealthy = tableReadSucceeded && jsonReadSucceeded && !tableError && !jsonError;
+  if (bothRemoteHealthy && options?.bypassCache) {
+    uniqueIds.forEach((cafeId) => {
+      const bizKey = normalizeEntityId(cafeId);
+      if (!authoritativeCafeSet.has(bizKey)) {
+        saveRewardsLocalCache(cafeId, []);
+        serverCheckedCafeSet.add(bizKey);
       }
     });
-  });
+  } else {
+    // Fall back to local cache only when remote failed or had no authoritative data
+    uniqueIds.forEach((cafeId) => {
+      const bizKey = normalizeEntityId(cafeId);
+      if (authoritativeCafeSet.has(bizKey)) {
+        return;
+      }
+      if (bothRemoteHealthy && serverCheckedCafeSet.has(bizKey)) {
+        return;
+      }
+      const cached = readRewardsLocalCache(cafeId, merchantsById);
+      if (cached.length > 0) {
+        cacheFallbackUsed = true;
+        cached.forEach((item) => {
+          pushRemoteReward(item);
+        });
+      }
+    });
+  }
 
   const remoteSucceeded = tableReadSucceeded || jsonReadSucceeded;
   const effectiveTableError = tableError || (!remoteSucceeded ? tableSchemaError : undefined);
@@ -2292,9 +2538,35 @@ export async function fetchRewardsForPublicCafesDb(
     .filter(Boolean)
     .join(' | ');
 
+  const diagnostics: RewardsFetchDiagnostics = {
+    buildId: WAFR_BUILD_ID,
+    supabaseHost: SUPABASE_HOST,
+    sessionEmail,
+    sessionMode,
+    tableStatus,
+    tableRawCount,
+    tableMatchedCount: tableRowsMatched,
+    tableDroppedCafeMismatch,
+    tableError: effectiveTableError,
+    anonRetryUsed,
+    anonTableRawCount,
+    catalogStatus,
+    catalogShapeByCafe,
+    catalogRowsMatched: jsonRowsMatched,
+    catalogError: effectiveJsonError,
+    cacheFallbackUsed,
+    serverAuthoritative: bothRemoteHealthy || authoritativeCafeSet.size > 0,
+    fetchedAt,
+  };
+
+  if (import.meta.env.DEV) {
+    console.debug('[WAFR Rewards Fetch Diagnostics]', diagnostics);
+  }
+
   return {
     rewards: Array.from(byId.values()),
     authoritativeCafeIds: Array.from(authoritativeCafeSet),
+    serverCheckedCafeIds: Array.from(serverCheckedCafeSet),
     remoteSucceeded,
     tableRowsMatched,
     jsonRowsMatched,
@@ -2302,6 +2574,7 @@ export async function fetchRewardsForPublicCafesDb(
     tableError: effectiveTableError,
     jsonError: effectiveJsonError,
     httpStatus,
+    diagnostics,
   };
 }
 
@@ -2384,7 +2657,7 @@ export async function saveRewardToSupabaseDb(
 
   let remoteTableError: string | undefined;
 
-  if (rewardsTableAvailable !== false) {
+  if (rewardsTableAvailable !== false && rewardsTableWritable !== false) {
     const workingPayload: Record<string, unknown> = {...basePayload};
     for (let attempt = 0; attempt < 6; attempt++) {
       try {
@@ -2396,6 +2669,7 @@ export async function saveRewardToSupabaseDb(
             .maybeSingle();
           if (!res.error && res.data) {
             rewardsTableAvailable = true;
+            rewardsTableWritable = true;
             const persistedId = String((res.data as DbRewardRow).id);
             const updatedCache = normalizedCafeRewards.map((item) =>
               item.id === normalizedReward.id ? {...item, id: persistedId} : item
@@ -2415,10 +2689,15 @@ export async function saveRewardToSupabaseDb(
               delete workingPayload[missingCol];
               continue;
             }
-            remoteTableError =
-              res.error.code === '42501'
-                ? 'لا تملك صلاحية حفظ المكافآت في قاعدة البيانات حالياً.'
-                : 'تعذر حفظ المكافأة في قاعدة البيانات. يرجى المحاولة مرة أخرى.';
+            if (res.error.code === '42501') {
+              rewardsTableWritable = false;
+              remoteTableError = 'لا تملك صلاحية حفظ المكافآت في جدول rewards حالياً.';
+              console.warn(
+                '[WAFR DB] public.rewards insert denied (42501); using cafes.rewards_catalog fallback.'
+              );
+              break;
+            }
+            remoteTableError = 'تعذر حفظ المكافأة في قاعدة البيانات. يرجى المحاولة مرة أخرى.';
             console.error('[WAFR DB] Insert into rewards table failed, using fallback:', res.error);
             break;
           }
@@ -2432,6 +2711,7 @@ export async function saveRewardToSupabaseDb(
             .maybeSingle();
           if (!res.error && res.data) {
             rewardsTableAvailable = true;
+            rewardsTableWritable = true;
             saveRewardsLocalCache(normalizedReward.merchantId, normalizedCafeRewards);
             void syncRewardsJsonToCafeDb(normalizedReward.merchantId, normalizedCafeRewards);
             return {persistedId: String((res.data as DbRewardRow).id), syncedRemote: true};
@@ -2447,10 +2727,15 @@ export async function saveRewardToSupabaseDb(
               delete workingPayload[missingCol];
               continue;
             }
-            remoteTableError =
-              res.error.code === '42501'
-                ? 'لا تملك صلاحية تعديل المكافآت في قاعدة البيانات حالياً.'
-                : 'تعذر تحديث المكافأة في قاعدة البيانات. يرجى المحاولة مرة أخرى.';
+            if (res.error.code === '42501') {
+              rewardsTableWritable = false;
+              remoteTableError = 'لا تملك صلاحية تعديل المكافآت في جدول rewards حالياً.';
+              console.warn(
+                '[WAFR DB] public.rewards update denied (42501); using cafes.rewards_catalog fallback.'
+              );
+              break;
+            }
+            remoteTableError = 'تعذر تحديث المكافأة في قاعدة البيانات. يرجى المحاولة مرة أخرى.';
             console.error('[WAFR DB] Update in rewards table failed, using fallback:', res.error);
             break;
           }
@@ -2504,7 +2789,7 @@ export async function deleteRewardFromSupabaseDb(
   if (!isValidUuid(cafeId)) return {ok: true};
 
   let deleteError: string | undefined;
-  if (rewardsTableAvailable !== false && isValidUuid(rewardId)) {
+  if (rewardsTableAvailable !== false && rewardsTableWritable !== false && isValidUuid(rewardId)) {
     try {
       const res = await supabase
         .from('rewards')
@@ -2514,15 +2799,19 @@ export async function deleteRewardFromSupabaseDb(
       if (res.error) {
         if (isMissingTableError(res.error)) {
           rewardsTableAvailable = false;
+        } else if (res.error.code === '42501') {
+          rewardsTableWritable = false;
+          deleteError = 'لا تملك صلاحية حذف هذه المكافأة من جدول rewards.';
+          console.warn(
+            '[WAFR DB] public.rewards delete denied (42501); using cafes.rewards_catalog fallback.'
+          );
         } else {
-          deleteError =
-            res.error.code === '42501'
-              ? 'لا تملك صلاحية حذف هذه المكافأة.'
-              : 'تعذر حذف المكافأة من قاعدة البيانات.';
+          deleteError = 'تعذر حذف المكافأة من قاعدة البيانات.';
           console.error('[WAFR DB] Delete from rewards table failed, using fallback:', res.error);
         }
       } else {
         rewardsTableAvailable = true;
+        rewardsTableWritable = true;
       }
     } catch (err) {
       deleteError = 'تعذر الاتصال بالخادم لحذف المكافأة.';

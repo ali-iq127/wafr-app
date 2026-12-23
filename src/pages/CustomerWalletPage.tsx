@@ -17,11 +17,9 @@ import {
   LogOut,
   Plus,
   QrCode,
-  RefreshCw,
   ShieldCheck,
   Store,
   Ticket,
-  X,
 } from 'lucide-react';
 import {useWafr} from '../context/WafrContext';
 import {
@@ -41,6 +39,7 @@ import {QrMatrix} from '../components/QrMatrix';
 import {SafeImage} from '../components/SafeImage';
 import {CustomerAuthView} from '../components/CustomerAuthView';
 import {CustomerBusinessesHub} from '../components/CustomerBusinessesHub';
+import {VoucherQrModal} from '../components/VoucherQrModal';
 import {getUnifiedCafeRewards} from '../lib/supabaseDb';
 import {ActiveVoucher} from '../types/wafr';
 
@@ -60,7 +59,6 @@ export function CustomerWalletPage() {
     stampCards,
     rewards,
     rewardsRefreshing,
-    lastRewardsSyncError,
     refreshRewards,
     claimCodes,
     addStampToCard,
@@ -76,6 +74,7 @@ export function CustomerWalletPage() {
   } = useWafr();
 
   const birthdayCardRef = useRef<HTMLElement>(null);
+  const memberQrRef = useRef<HTMLDivElement>(null);
   const [birthdayHighlighted, setBirthdayHighlighted] = useState(false);
 
   const [showCardQr, setShowCardQr] = useState(false);
@@ -123,6 +122,14 @@ export function CustomerWalletPage() {
   }, [cafeCustomer?.id, cafeCustomer?.birthDay, cafeCustomer?.birthMonth]);
 
   useEffect(() => {
+    if (!showCardQr) return;
+    const timer = window.setTimeout(() => {
+      memberQrRef.current?.scrollIntoView({behavior: 'smooth', block: 'center'});
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [showCardQr]);
+
+  useEffect(() => {
     if (!birthdayFocusRequest) return;
     setSelectedCustomerCafeId(birthdayFocusRequest.merchantId);
     setBirthdayHighlighted(true);
@@ -149,8 +156,8 @@ export function CustomerWalletPage() {
     : '';
 
   useEffect(() => {
-    if (!selectedCafe || !cafeRewardsResultPre) return;
-    console.info('[WAFR Rewards Debug][CustomerWalletPage]', {
+    if (!import.meta.env.DEV || !selectedCafe || !cafeRewardsResultPre) return;
+    console.debug('[WAFR Rewards Debug][CustomerWalletPage]', {
       cafeId: selectedCafe.id,
       cafeName: selectedCafe.name,
       rawCount: cafeRewardsResultPre.rawCount,
@@ -211,20 +218,7 @@ export function CustomerWalletPage() {
   const cafeStampCards = stampCards.filter((card) => card.merchantId === selectedCafe.id);
   const cafeRewardsResult =
     cafeRewardsResultPre ?? getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
-  const {
-    rawCount,
-    matchedBusinessRewards,
-    activeRewards,
-    mergedEntries,
-    mergedRewards: cafeActiveRewards,
-    sourceById,
-    catalogCount,
-    primaryCount,
-    mergedCount,
-    primaryGoalReward,
-  } = cafeRewardsResult;
-  const businessCount = matchedBusinessRewards.length;
-  const activeCount = activeRewards.length;
+  const {mergedRewards: cafeActiveRewards, primaryGoalReward} = cafeRewardsResult;
   const cafePointRewards = cafeActiveRewards.filter((r) => (r.rewardMode || 'points') === 'points');
   const cafeVoucherRewards = cafeActiveRewards.filter((r) => r.rewardMode === 'voucher');
 
@@ -494,7 +488,10 @@ export function CustomerWalletPage() {
               </button>
             </div>
           ) : (
-            <div className="my-6 flex flex-col sm:flex-row items-center gap-6 bg-white/10 rounded-xl p-4 backdrop-blur-xs">
+            <div
+              ref={memberQrRef}
+              className="my-6 flex flex-col sm:flex-row items-center gap-6 bg-white/10 rounded-xl p-4 backdrop-blur-xs scroll-mt-24"
+            >
               <div className="bg-white p-2 rounded-xl shrink-0">
                 <QrMatrix value={`${selectedCafe.shortCode}|${cafeMemberCode}`} size={132} />
               </div>
@@ -894,41 +891,12 @@ export function CustomerWalletPage() {
               · لا يمكن استخدام نقاط نشاط آخر هنا
             </p>
           </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {cafeActiveRewards.length > 0 && (
-              <span className="inline-flex items-center px-3 py-1.5 rounded-lg bg-[#EEF4FF] text-[#1D63ED] text-xs font-bold tabular-nums">
-                {cafeActiveRewards.length} مكافأة مفعّلة
-              </span>
-            )}
-            <button
-              type="button"
-              disabled={rewardsRefreshing}
-              onClick={() =>
-                void refreshRewards(selectedCafe.id, {
-                  forceRemote: true,
-                  bypassCache: true,
-                  notifyOnSuccess: true,
-                })
-              }
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-[#EEF4FF] hover:border-[#1D63ED]/40 text-[#071022] hover:text-[#1D63ED] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-              <span>{rewardsRefreshing ? 'جارٍ المزامنة...' : 'إعادة مزامنة'}</span>
-            </button>
-          </div>
+          {cafeActiveRewards.length > 0 && (
+            <span className="inline-flex items-center px-3 py-1.5 rounded-lg bg-[#EEF4FF] text-[#1D63ED] text-xs font-bold tabular-nums">
+              {cafeActiveRewards.length} مكافأة مفعّلة
+            </span>
+          )}
         </div>
-
-        {lastRewardsSyncError && (
-          <div
-            role="alert"
-            className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 space-y-1"
-          >
-            <p className="font-bold">تعذر تحديث كتالوج المكافآت من الخادم — تم الاحتفاظ بالقائمة الحالية</p>
-            <p className="font-mono text-[11px] text-amber-800 break-all" dir="ltr">
-              {lastRewardsSyncError}
-            </p>
-          </div>
-        )}
 
         {cafeActiveRewards.length === 0 ? (
           <div className="rounded-xl bg-[#F8FAFC] border border-dashed border-slate-200 p-8 text-center space-y-2.5">
@@ -942,21 +910,6 @@ export function CustomerWalletPage() {
               يمكنك جمع النقاط للوصول إلى قسيمة المكافأة الأساسية: {selectedCafe.rewardTitle} عند{' '}
               {VOUCHER_TARGET_POINTS} نقطة.
             </p>
-            <button
-              type="button"
-              disabled={rewardsRefreshing}
-              onClick={() =>
-                void refreshRewards(selectedCafe.id, {
-                  forceRemote: true,
-                  bypassCache: true,
-                  notifyOnSuccess: true,
-                })
-              }
-              className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#EEF4FF] hover:bg-[#DCE8FF] text-[#1D63ED] text-xs font-semibold cursor-pointer disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-              <span>إعادة مزامنة الآن</span>
-            </button>
           </div>
         ) : (
           <>
@@ -971,7 +924,7 @@ export function CustomerWalletPage() {
                     const rewardPoints = Math.max(0, Number(reward.pointsCost) || 0);
                     const customerPointsNum = Number(cafePoints) || 0;
                     const canAfford = customerPointsNum >= rewardPoints;
-                    const itemSource = sourceById[reward.id] || 'catalog';
+                    const isPrimaryItem = reward.isPrimary === true;
                     return (
                       <article
                         key={reward.id}
@@ -995,15 +948,11 @@ export function CustomerWalletPage() {
                             >
                               {canAfford ? 'جاهزة' : 'غير متاحة لعدم كفاية الرصيد'}
                             </span>
-                            <span
-                              className={`absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-xs ${
-                                itemSource === 'primary'
-                                  ? 'bg-[#071022]/85 text-blue-200'
-                                  : 'bg-[#1D63ED]/90 text-white'
-                              }`}
-                            >
-                              {itemSource === 'primary' ? 'المكافأة الرئيسية' : 'كتالوج المكافآت'}
-                            </span>
+                            {isPrimaryItem && (
+                              <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-[#1D63ED]/95 text-white backdrop-blur-xs">
+                                مكافأة أساسية
+                              </span>
+                            )}
                           </div>
                           <div className="p-4 space-y-1.5">
                             <div className="flex items-start justify-between gap-2">
@@ -1060,6 +1009,7 @@ export function CustomerWalletPage() {
                     const requirementLabel =
                       reward.voucherLabel ||
                       (reward.stampsCost ? `${reward.stampsCost} أختام` : 'قسيمة مكافأة');
+                    const isPrimaryItem = reward.isPrimary === true;
                     return (
                       <article
                         key={reward.id}
@@ -1077,6 +1027,11 @@ export function CustomerWalletPage() {
                             <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600/95 text-white backdrop-blur-xs">
                               جاهزة
                             </span>
+                            {isPrimaryItem && (
+                              <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-[#1D63ED]/95 text-white backdrop-blur-xs">
+                                مكافأة أساسية
+                              </span>
+                            )}
                           </div>
                           <div className="p-4 space-y-1.5">
                             <div className="flex items-start justify-between gap-2">
@@ -1113,29 +1068,6 @@ export function CustomerWalletPage() {
             )}
           </>
         )}
-        {/* Temporary dev diagnostic bar to inspect merged reward counts & sources */}
-        <div
-          className="rounded-xl border border-dashed border-slate-300 bg-slate-50/90 px-3.5 py-2 text-[11px] font-mono text-slate-600 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums"
-          dir="ltr"
-        >
-          <span>rawCount: {rawCount}</span>
-          <span>businessCount: {businessCount}</span>
-          <span>activeCount: {activeCount}</span>
-          <span>catalogCount: {catalogCount}</span>
-          <span>primaryCount: {primaryCount}</span>
-          <span>mergedCount: {mergedCount}</span>
-          {mergedEntries.length > 0 && (
-            <span className="w-full text-slate-500 break-words">
-              sources:{' '}
-              {mergedEntries
-                .map(({reward, source}) => `[${source}] ${reward.title}`)
-                .join(' | ')}
-            </span>
-          )}
-          {lastRewardsSyncError && (
-            <span className="text-red-600 break-all w-full">syncError: {lastRewardsSyncError}</span>
-          )}
-        </div>
       </section>
 
       {/* Stamp Cards for THIS business only */}
@@ -1284,76 +1216,16 @@ export function CustomerWalletPage() {
         </button>
       </div>
 
-      {/* Issued Voucher Modal */}
-      {issuedVoucherModal && (
-        <div
-          className="fixed inset-0 z-50 bg-[#040914]/70 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setIssuedVoucherModal(null)}
-        >
-          <div
-            className="w-full max-w-sm bg-white rounded-3xl p-6 text-center space-y-5 animate-modal-enter shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between text-right gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-12 h-12 rounded-xl overflow-hidden border border-slate-200 bg-[#071022] shrink-0">
-                  <SafeImage
-                    src={issuedVoucherModal.imageUrl || selectedCafe.rewardImageUrl}
-                    alt={issuedVoucherModal.title}
-                    fallbackIcon="gift"
-                    compact
-                    className="w-full h-full object-cover"
-                  />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[#1D63ED] truncate">
-                    {issuedVoucherModal.merchantName}
-                  </p>
-                  <h3 className="text-base font-bold text-[#071022] mt-0.5 truncate">
-                    {issuedVoucherModal.title}
-                  </h3>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIssuedVoucherModal(null)}
-                className="w-9 h-9 rounded-lg hover:bg-slate-100 flex items-center justify-center cursor-pointer shrink-0"
-                aria-label="إغلاق"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-4 bg-[#F4F7FB] rounded-2xl inline-block">
-              <QrMatrix value={issuedVoucherModal.qrPayload} size={184} />
-            </div>
-
-            <div className="space-y-1.5">
-              <p
-                className="font-mono text-sm font-bold text-[#071022] bg-[#F4F7FB] inline-block px-4 py-2 rounded-lg"
-                dir="ltr"
-              >
-                {issuedVoucherModal.code}
-              </p>
-              <p className="text-xs text-slate-500">
-                قدّم هذا الرمز لكاشير{' '}
-                <strong className="text-[#071022]">{issuedVoucherModal.merchantName}</strong> لاستلام:{' '}
-                <strong className="text-[#071022]">{issuedVoucherModal.title}</strong>
-              </p>
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => setIssuedVoucherModal(null)}
-                className="w-full h-11 rounded-xl bg-[#071022] hover:bg-[#0F2144] text-white text-xs font-semibold cursor-pointer"
-              >
-                تم، إغلاق
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Issued Voucher QR Modal (portal rendered above bottom navigation) */}
+      <VoucherQrModal
+        voucher={issuedVoucherModal}
+        fallbackImageUrl={selectedCafe.rewardImageUrl}
+        onClose={() => setIssuedVoucherModal(null)}
+        onCopy={(code) => {
+          void navigator.clipboard?.writeText(code).catch(() => undefined);
+          notify('تم نسخ رمز القسيمة', code, 'info');
+        }}
+      />
     </div>
   );
 }

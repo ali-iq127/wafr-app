@@ -81,6 +81,12 @@ export function AppShell({children}: {children: React.ReactNode}) {
   const drawerScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    const closeDrawer = () => setMobileMenuOpen(false);
+    window.addEventListener('wafr:qr-modal-open', closeDrawer);
+    return () => window.removeEventListener('wafr:qr-modal-open', closeDrawer);
+  }, []);
+
+  useEffect(() => {
     if (!mobileMenuOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMobileMenuOpen(false);

@@ -12,11 +12,11 @@ import {
   X,
 } from 'lucide-react';
 import {useWafr} from '../context/WafrContext';
-import {getPresetImageForRewardTitle} from '../data/demoData';
+import {VOUCHER_TARGET_POINTS, getPresetImageForRewardTitle} from '../data/demoData';
 import {
+  getUnifiedCafeRewards,
   normalizeArabicDigits,
   normalizePositiveInt,
-  rewardBelongsToCafe,
 } from '../lib/supabaseDb';
 import {Merchant, RewardItem, RewardMode} from '../types/wafr';
 import {RewardImagePicker} from './RewardImagePicker';
@@ -41,7 +41,7 @@ export function MerchantRewardsCatalogSection({
   const merchantBranches = branchesByMerchant[merchant.id] || [];
   const branchNameById = new Map(merchantBranches.map((b) => [b.id, b.name]));
 
-  const [filterMode, setFilterMode] = useState<'الكل' | RewardMode>('الكل');
+  const [filterMode, setFilterMode] = useState<'الكل' | 'primary' | RewardMode>('الكل');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingReward, setEditingReward] = useState<RewardItem | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -51,6 +51,7 @@ export function MerchantRewardsCatalogSection({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [category, setCategory] = useState<RewardItem['category']>('مشروبات');
+  const [rewardRole, setRewardRole] = useState<'primary' | 'catalog'>('catalog');
   const [rewardMode, setRewardMode] = useState<RewardMode>('points');
   const [branchId, setBranchId] = useState('');
   const [pointsCost, setPointsCost] = useState('50');
@@ -62,12 +63,16 @@ export function MerchantRewardsCatalogSection({
   const [imageIsCustom, setImageIsCustom] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const merchantRewards = rewards.filter((r) => rewardBelongsToCafe(r, merchant.id));
+  const unifiedResult = getUnifiedCafeRewards(rewards, merchant, VOUCHER_TARGET_POINTS);
+  const merchantRewards = unifiedResult.unifiedAllRewards;
   const filteredRewards =
     filterMode === 'الكل'
       ? merchantRewards
-      : merchantRewards.filter((r) => (r.rewardMode || 'points') === filterMode);
+      : filterMode === 'primary'
+        ? merchantRewards.filter((r) => r.isPrimary === true)
+        : merchantRewards.filter((r) => (r.rewardMode || 'points') === filterMode);
 
+  const primaryItemsCount = merchantRewards.filter((r) => r.isPrimary === true).length;
   const pointsCount = merchantRewards.filter((r) => (r.rewardMode || 'points') === 'points').length;
   const voucherCount = merchantRewards.filter((r) => r.rewardMode === 'voucher').length;
 
@@ -75,6 +80,7 @@ export function MerchantRewardsCatalogSection({
     setTitle('');
     setDescription('');
     setCategory('مشروبات');
+    setRewardRole('catalog');
     setRewardMode('points');
     setBranchId('');
     setPointsCost('50');
@@ -99,6 +105,7 @@ export function MerchantRewardsCatalogSection({
     setTitle(reward.title);
     setDescription(reward.description || '');
     setCategory(reward.category);
+    setRewardRole(reward.isPrimary === true ? 'primary' : 'catalog');
     setRewardMode(reward.rewardMode || 'points');
     setBranchId(reward.branchId || '');
     setPointsCost(String(reward.pointsCost || 50));
@@ -158,13 +165,17 @@ export function MerchantRewardsCatalogSection({
       voucherLabel: resolvedVoucherLabel,
       valueIqd: Math.max(500, parsedValue),
       isActive,
+      isPrimary: rewardRole === 'primary',
       imageUrl: imageUrl.trim() || undefined,
     };
 
     setSubmitting(true);
     try {
       if (editingReward) {
-        const result = await updateMerchantReward(editingReward.id, payload);
+        const result = await updateMerchantReward(editingReward.id, {
+          ...payload,
+          merchantId: merchant.id,
+        });
         if (!result.ok) {
           setFormError(result.error || 'تعذر تحديث المكافأة حالياً. يرجى المحاولة مرة أخرى.');
           return;
@@ -188,15 +199,15 @@ export function MerchantRewardsCatalogSection({
   };
 
   return (
-    <div className="space-y-5 pt-5 border-t border-slate-100">
+    <div className="space-y-5">
       {/* Sub-header & Add button */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h4 className="text-base font-bold text-[#071022]">
-            كتالوج المكافآت المتعددة ({merchant.name})
+            مكافآت {merchant.name} (الأساسية والكتالوج الموحّد)
           </h4>
           <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-            أضف عدداً غير محدود من المكافآت (شاي، قهوة، أركيلة، مشروب بارد، عطر، خصم خاص...) لتظهر تلقائياً في محفظة زبائن هذا النشاط فقط.
+            عدّل المكافأة الأساسية أو أضف مكافآت جديدة (شاي، قهوة، أركيلة، مشروب بارد، عطر...) لتظهر في قائمة واحدة موحّدة لزبائن هذا النشاط.
           </p>
         </div>
 
@@ -212,9 +223,10 @@ export function MerchantRewardsCatalogSection({
 
       {/* Filter Pills */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#F4F7FB]">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#F4F7FB]">
           {[
             {id: 'الكل' as const, label: `الكل (${merchantRewards.length})`},
+            {id: 'primary' as const, label: `مكافآت أساسية (${primaryItemsCount})`},
             {id: 'points' as const, label: `مقابل نقاط (${pointsCount})`},
             {id: 'voucher' as const, label: `مقابل قسيمة / أختام (${voucherCount})`},
           ].map((tab) => (
@@ -260,6 +272,7 @@ export function MerchantRewardsCatalogSection({
           {filteredRewards.map((reward) => {
             const isVoucher = reward.rewardMode === 'voucher';
             const active = reward.isActive !== false;
+            const isPrimaryItem = reward.isPrimary === true;
             const costLabel = isVoucher
               ? reward.voucherLabel || (reward.stampsCost ? `${reward.stampsCost} أختام` : 'قسيمة مكافأة')
               : `${reward.pointsCost.toLocaleString('en-US')} نقطة`;
@@ -299,6 +312,11 @@ export function MerchantRewardsCatalogSection({
                       )}
                       <span>{isVoucher ? 'مقابل قسيمة / أختام' : 'مقابل نقاط'}</span>
                     </span>
+                    {isPrimaryItem && (
+                      <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-[#1D63ED]/95 text-white backdrop-blur-xs">
+                        مكافأة أساسية
+                      </span>
+                    )}
                   </div>
 
                   <div className="p-4 space-y-2">
@@ -331,7 +349,7 @@ export function MerchantRewardsCatalogSection({
                 <div className="px-4 py-3 border-t border-slate-100 bg-[#F8FAFC] flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    onClick={() => toggleMerchantRewardActive(reward.id)}
+                    onClick={() => toggleMerchantRewardActive(reward.id, merchant.id)}
                     className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                       active
                         ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
@@ -357,7 +375,7 @@ export function MerchantRewardsCatalogSection({
                         <button
                           type="button"
                           onClick={() => {
-                            deleteMerchantReward(reward.id);
+                            deleteMerchantReward(reward.id, merchant.id);
                             setConfirmDeleteId(null);
                           }}
                           className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer"
@@ -406,7 +424,13 @@ export function MerchantRewardsCatalogSection({
             <div className="flex items-start justify-between gap-3 mb-5">
               <div>
                 <h3 className="text-lg font-bold text-[#071022]">
-                  {editingReward ? 'تعديل المكافأة' : 'إضافة مكافأة جديدة'}
+                  {editingReward
+                    ? rewardRole === 'primary'
+                      ? 'تعديل المكافأة الأساسية'
+                      : 'تعديل المكافأة'
+                    : rewardRole === 'primary'
+                      ? 'إضافة مكافأة أساسية جديدة'
+                      : 'إضافة مكافأة جديدة'}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   تظهر هذه المكافأة حصراً لزبائن {merchant.name} داخل المحفظة الرقمية
@@ -479,9 +503,40 @@ export function MerchantRewardsCatalogSection({
                     />
                   </div>
 
+                  {/* Reward Role Selector (Primary vs Catalog) */}
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-semibold text-slate-600">تصنيف المكافأة</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRewardRole('primary')}
+                        className={`h-10 px-3 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                          rewardRole === 'primary'
+                            ? 'bg-[#1D63ED] border-[#1D63ED] text-white'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Gift className="w-3.5 h-3.5" />
+                        <span>مكافأة أساسية</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRewardRole('catalog')}
+                        className={`h-10 px-3 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                          rewardRole === 'catalog'
+                            ? 'bg-[#071022] border-[#071022] text-white'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Ticket className="w-3.5 h-3.5" />
+                        <span>مكافأة كتالوج</span>
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Reward Type Single Selector */}
                   <div className="space-y-1.5">
-                    <p className="text-xs font-semibold text-slate-600">نوع المكافأة</p>
+                    <p className="text-xs font-semibold text-slate-600">طريقة الاستبدال</p>
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
@@ -566,6 +621,7 @@ export function MerchantRewardsCatalogSection({
                       <option value="مأكولات">مأكولات</option>
                       <option value="خصومات">خصومات</option>
                       <option value="خدمات">خدمات</option>
+                      <option value="أخرى">أخرى</option>
                     </select>
                   </div>
                   <div>
@@ -627,6 +683,7 @@ export function MerchantRewardsCatalogSection({
                       <option value="مأكولات">مأكولات</option>
                       <option value="خصومات">خصومات</option>
                       <option value="خدمات">خدمات</option>
+                      <option value="أخرى">أخرى</option>
                     </select>
                   </div>
                   <div className="sm:col-span-2">

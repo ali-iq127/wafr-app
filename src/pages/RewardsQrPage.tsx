@@ -1,9 +1,10 @@
 import {useEffect, useState} from 'react';
-import {ArrowRight, Check, Copy, QrCode, RefreshCw, Store, Sun, X} from 'lucide-react';
+import {ArrowRight, Check, Copy, QrCode, Store, Sun} from 'lucide-react';
 import {useWafr} from '../context/WafrContext';
 import {QrMatrix} from '../components/QrMatrix';
 import {SafeImage} from '../components/SafeImage';
 import {CustomerAuthView} from '../components/CustomerAuthView';
+import {VoucherQrModal} from '../components/VoucherQrModal';
 import {VOUCHER_TARGET_POINTS} from '../data/demoData';
 import {getUnifiedCafeRewards} from '../lib/supabaseDb';
 import {ActiveVoucher, RewardCategory} from '../types/wafr';
@@ -27,7 +28,6 @@ export function RewardsQrPage() {
     merchants,
     rewards,
     rewardsRefreshing,
-    lastRewardsSyncError,
     refreshRewards,
     rewardsSubView: view,
     setRewardsSubView: setView,
@@ -73,8 +73,8 @@ export function RewardsQrPage() {
     : '';
 
   useEffect(() => {
-    if (!selectedCafe || !cafeRewardsResult) return;
-    console.info('[WAFR Rewards Debug][RewardsQrPage]', {
+    if (!import.meta.env.DEV || !selectedCafe || !cafeRewardsResult) return;
+    console.debug('[WAFR Rewards Debug][RewardsQrPage]', {
       cafeId: selectedCafe.id,
       cafeName: selectedCafe.name,
       rawCount: cafeRewardsResult.rawCount,
@@ -148,20 +148,7 @@ export function RewardsQrPage() {
   const cafeVouchers = getCustomerVouchersForCafe(selectedCafe.id);
   const resolvedRewardsResult =
     cafeRewardsResult ?? getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
-  const {
-    rawCount,
-    matchedBusinessRewards,
-    activeRewards,
-    mergedEntries,
-    mergedRewards: cafeRewards,
-    sourceById,
-    catalogCount,
-    primaryCount,
-    mergedCount,
-    primaryGoalReward,
-  } = resolvedRewardsResult;
-  const businessCount = matchedBusinessRewards.length;
-  const activeCount = activeRewards.length;
+  const {mergedRewards: cafeRewards} = resolvedRewardsResult;
 
   const extraCategories = Array.from(
     new Set(
@@ -236,25 +223,7 @@ export function RewardsQrPage() {
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full sm:w-auto">
-          <button
-            type="button"
-            disabled={rewardsRefreshing}
-            onClick={() => {
-              setCategory('الكل');
-              void refreshRewards(selectedCafe.id, {
-                forceRemote: true,
-                bypassCache: true,
-                notifyOnSuccess: true,
-              });
-            }}
-            className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 rounded-xl bg-white hover:bg-[#EEF4FF] border border-slate-200 hover:border-[#1D63ED]/40 text-[#071022] hover:text-[#1D63ED] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-            <span>{rewardsRefreshing ? 'جارٍ المزامنة...' : 'إعادة مزامنة'}</span>
-          </button>
-
-          <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-white border border-slate-200 w-full sm:w-fit">
+        <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-white border border-slate-200 w-full sm:w-fit">
             {[
               {id: 'catalog' as const, label: 'المكافآت'},
               {id: 'myqr' as const, label: 'بطاقة QR'},
@@ -271,7 +240,6 @@ export function RewardsQrPage() {
                 {tab.label}
               </button>
             ))}
-          </div>
         </div>
       </div>
 
@@ -295,18 +263,6 @@ export function RewardsQrPage() {
             ))}
           </div>
 
-          {lastRewardsSyncError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 space-y-1"
-            >
-              <p className="font-bold">تعذر تحديث المكافآت من الخادم — تم الاحتفاظ بالقائمة الحالية</p>
-              <p className="font-mono text-[11px] text-amber-800 break-all" dir="ltr">
-                {lastRewardsSyncError}
-              </p>
-            </div>
-          )}
-
           {filteredRewards.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 text-center space-y-3">
               <p className="text-sm text-slate-600">
@@ -316,8 +272,8 @@ export function RewardsQrPage() {
                     ? `لا توجد مكافآت مفعّلة حالياً لدى ${selectedCafe.name}.`
                     : `لا توجد مكافآت مفعّلة حالياً في تصنيف "${category}" لدى ${selectedCafe.name}.`}
               </p>
-              <div className="flex items-center justify-center gap-2 flex-wrap">
-                {!isAllCategory && (
+              {!isAllCategory && (
+                <div className="flex items-center justify-center">
                   <button
                     type="button"
                     onClick={() => setCategory('الكل')}
@@ -325,24 +281,8 @@ export function RewardsQrPage() {
                   >
                     عرض الكل ({cafeRewards.length})
                   </button>
-                )}
-                <button
-                  type="button"
-                  disabled={rewardsRefreshing}
-                  onClick={() => {
-                    setCategory('الكل');
-                    void refreshRewards(selectedCafe.id, {
-                      forceRemote: true,
-                      bypassCache: true,
-                      notifyOnSuccess: true,
-                    });
-                  }}
-                  className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#EEF4FF] hover:bg-[#DCE8FF] text-[#1D63ED] text-xs font-semibold cursor-pointer disabled:opacity-60"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${rewardsRefreshing ? 'animate-spin' : ''}`} />
-                  <span>إعادة مزامنة الآن</span>
-                </button>
-              </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
@@ -350,7 +290,7 @@ export function RewardsQrPage() {
                 const isVoucherMode = reward.rewardMode === 'voucher';
                 const rewardPoints = Math.max(0, Number(reward.pointsCost) || 0);
                 const canAfford = isVoucherMode || cafePoints >= rewardPoints;
-                const itemSource = sourceById[reward.id] || 'catalog';
+                const isPrimaryItem = reward.isPrimary === true;
                 return (
                   <article
                     key={reward.id}
@@ -373,15 +313,11 @@ export function RewardsQrPage() {
                       >
                         {canAfford ? 'جاهزة' : 'غير متاحة لعدم كفاية الرصيد'}
                       </span>
-                      <span
-                        className={`absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-xs ${
-                          itemSource === 'primary'
-                            ? 'bg-[#071022]/85 text-blue-200'
-                            : 'bg-[#1D63ED]/90 text-white'
-                        }`}
-                      >
-                        {itemSource === 'primary' ? 'المكافأة الرئيسية' : 'كتالوج المكافآت'}
-                      </span>
+                      {isPrimaryItem && (
+                        <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-[#1D63ED]/95 text-white backdrop-blur-xs">
+                          مكافأة أساسية
+                        </span>
+                      )}
                     </div>
                     <div className="p-5 flex-1 flex flex-col justify-between gap-4">
                       <div>
@@ -434,33 +370,6 @@ export function RewardsQrPage() {
               })}
             </div>
           )}
-
-          {/* Temporary dev diagnostic bar to inspect merged reward counts & sources */}
-          <div
-            className="rounded-xl border border-dashed border-slate-300 bg-slate-50/90 px-3.5 py-2 text-[11px] font-mono text-slate-600 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums"
-            dir="ltr"
-          >
-            <span>rawCount: {rawCount}</span>
-            <span>businessCount: {businessCount}</span>
-            <span>activeCount: {activeCount}</span>
-            <span>catalogCount: {catalogCount}</span>
-            <span>primaryCount: {primaryCount}</span>
-            <span>mergedCount: {mergedCount}</span>
-            <span>primaryGoal: {primaryGoalReward ? 1 : 0}</span>
-            <span>shownCount: {filteredRewards.length}</span>
-            <span>category: {category}</span>
-            {mergedEntries.length > 0 && (
-              <span className="w-full text-slate-500 break-words">
-                sources:{' '}
-                {mergedEntries
-                  .map(({reward, source}) => `[${source}] ${reward.title}`)
-                  .join(' | ')}
-              </span>
-            )}
-            {lastRewardsSyncError && (
-              <span className="text-red-600 break-all w-full">syncError: {lastRewardsSyncError}</span>
-            )}
-          </div>
         </div>
       )}
 
@@ -620,79 +529,13 @@ export function RewardsQrPage() {
         </div>
       )}
 
-      {/* Voucher QR Modal */}
-      {activePass && (
-        <div
-          className="fixed inset-0 z-50 bg-[#040914]/70 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setActivePass(null)}
-        >
-          <div
-            className="w-full max-w-sm bg-white rounded-3xl p-6 text-center space-y-5 animate-modal-enter shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between text-right gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-12 h-12 rounded-xl overflow-hidden border border-slate-200 bg-[#071022] shrink-0">
-                  <SafeImage
-                    src={activePass.imageUrl}
-                    alt={activePass.title}
-                    fallbackIcon="gift"
-                    compact
-                    className="w-full h-full object-cover"
-                  />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-[#1D63ED] truncate">
-                    {activePass.merchantName}
-                  </p>
-                  <h3 className="text-base font-bold text-[#071022] mt-0.5 truncate">
-                    {activePass.title}
-                  </h3>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActivePass(null)}
-                className="w-9 h-9 rounded-lg hover:bg-slate-100 flex items-center justify-center cursor-pointer shrink-0"
-                aria-label="إغلاق"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-4 bg-[#F4F7FB] rounded-2xl inline-block">
-              <QrMatrix value={activePass.qrPayload} size={196} />
-            </div>
-
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => handleCopy(activePass.code, 'رمز القسيمة')}
-                className="inline-flex items-center gap-2 font-mono text-sm font-bold text-[#071022] bg-[#F4F7FB] hover:bg-slate-200 px-4 py-2 rounded-lg cursor-pointer"
-                dir="ltr"
-              >
-                <span>{activePass.code}</span>
-                {copiedKey === activePass.code ? (
-                  <Check className="w-4 h-4 text-[#1D63ED]" />
-                ) : (
-                  <Copy className="w-4 h-4 text-slate-500" />
-                )}
-              </button>
-              <p className="text-xs text-slate-500 tabular-nums">
-                الحالة: {activePass.status} · ينتهي في {activePass.expiresAt}
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setActivePass(null)}
-              className="w-full h-11 rounded-xl bg-[#071022] text-white text-sm font-semibold cursor-pointer"
-            >
-              إغلاق البطاقة
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Voucher QR Modal (portal rendered above bottom navigation) */}
+      <VoucherQrModal
+        voucher={activePass}
+        fallbackImageUrl={selectedCafe.rewardImageUrl}
+        onClose={() => setActivePass(null)}
+        onCopy={(code) => void handleCopy(code, 'رمز القسيمة')}
+      />
     </div>
   );
 }

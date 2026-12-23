@@ -171,6 +171,7 @@ export interface RewardItem {
   stockLeft: number;
   validDays: number;
   isActive?: boolean;
+  isPrimary?: boolean;
   imageUrl?: string;
 }
 

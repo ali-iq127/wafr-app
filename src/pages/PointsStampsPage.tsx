@@ -2,6 +2,8 @@ import {useState} from 'react';
 import {ArrowRight, Check, Gift, Lock, Plus, Store} from 'lucide-react';
 import {useWafr} from '../context/WafrContext';
 import {CustomerAuthView} from '../components/CustomerAuthView';
+import {VoucherQrModal} from '../components/VoucherQrModal';
+import {ActiveVoucher} from '../types/wafr';
 import {
   POINT_VALUE_IQD,
   TIER_BENEFITS,
@@ -22,7 +24,9 @@ export function PointsStampsPage() {
     addStampToCard,
     claimStampCardReward,
     setRoute,
+    notify,
   } = useWafr();
+  const [issuedVoucher, setIssuedVoucher] = useState<ActiveVoucher | null>(null);
 
   const [activeTab, setActiveTab] = useState<'stamps' | 'tiers'>('stamps');
   const [monthlySpend, setMonthlySpend] = useState(150000);
@@ -198,7 +202,7 @@ export function PointsStampsPage() {
                       type="button"
                       onClick={() => {
                         void claimStampCardReward(card.id).then((voucher) => {
-                          if (voucher) setRoute('rewards');
+                          if (voucher) setIssuedVoucher(voucher);
                         });
                       }}
                       className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#1D63ED] hover:bg-[#2E73F7] text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
@@ -358,6 +362,16 @@ export function PointsStampsPage() {
           </div>
         </div>
       )}
+
+      {/* Voucher QR Modal (portal rendered above bottom navigation) */}
+      <VoucherQrModal
+        voucher={issuedVoucher}
+        onClose={() => setIssuedVoucher(null)}
+        onCopy={(code) => {
+          void navigator.clipboard?.writeText(code).catch(() => undefined);
+          notify('تم نسخ رمز القسيمة', code, 'info');
+        }}
+      />
     </div>
   );
 }
