@@ -596,7 +596,11 @@ export function compareVouchersNewestFirst(a: ActiveVoucher, b: ActiveVoucher): 
   const parseTs = (v: ActiveVoucher): number => {
     const raw = String(v.createdAtIso || v.createdAt || '').trim();
     if (!raw) return 0;
-    const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T');
+    let normalized = raw.includes('T') ? raw : raw.replace(' ', 'T');
+    // iOS/Safari requires full ±HH:MM offset and max 3-digit fractional seconds
+    normalized = normalized
+      .replace(/\.(\d{3})\d+/, '.$1')
+      .replace(/([+-]\d{2})$/, '$1:00');
     const ms = Date.parse(normalized);
     return Number.isFinite(ms) ? ms : 0;
   };
@@ -4326,7 +4330,7 @@ function writeRawVouchersCache(cafeId: string, vouchers: ActiveVoucher[]): void 
 
 export function readActiveVouchersLocalCache(cafeId?: string): ActiveVoucher[] {
   if (typeof window === 'undefined') return [];
-  if (cafeId) return readRawVouchersCache(cafeId);
+  if (cafeId) return readRawVouchersCache(cafeId).sort(compareVouchersNewestFirst);
   const collected: ActiveVoucher[] = [];
   try {
     for (let i = 0; i < window.localStorage.length; i += 1) {
@@ -4342,7 +4346,7 @@ export function readActiveVouchersLocalCache(cafeId?: string): ActiveVoucher[] {
   } catch {
     // Ignore storage errors
   }
-  return collected;
+  return collected.sort(compareVouchersNewestFirst);
 }
 
 export function saveActiveVoucherLocalCache(voucher: ActiveVoucher): void {
