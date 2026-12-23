@@ -1441,11 +1441,8 @@ function isMissingTableError(error: {code?: string; message?: string} | null | u
   if (!error) return false;
   return (
     error.code === 'PGRST205' ||
-    error.code === 'PGRST125' ||
     error.code === '42P01' ||
-    /could not find the table|does not exist|invalid path specified in request url/i.test(
-      error.message || ''
-    )
+    /could not find the table|does not exist/i.test(error.message || '')
   );
 }
 
@@ -2568,11 +2565,18 @@ export function mapAuthErrorMessage(raw?: string | null): string {
 
 export function mapCustomerAuthErrorMessage(
   raw?: string | null,
-  mode: 'signin' | 'signup' = 'signin'
+  mode: 'signin' | 'signup' = 'signin',
+  meta?: {code?: string | null; status?: number | null}
 ): string {
-  const text = (raw || '').toLowerCase();
+  const text = `${meta?.code || ''} ${raw || ''}`.toLowerCase();
+  const detailParts: string[] = [];
+  if (typeof meta?.status === 'number' && meta.status > 0) detailParts.push(`HTTP ${meta.status}`);
+  if (meta?.code) detailParts.push(meta.code);
+  if (raw && raw.trim()) detailParts.push(raw.trim());
+  const detailSuffix = detailParts.length > 0 ? ` (${detailParts.join(' — ')})` : '';
+
   if (text.includes('invalid login credentials') || text.includes('invalid_credentials')) {
-    return 'رقم الهاتف / البريد الإلكتروني أو كلمة المرور غير صحيحة.';
+    return `رقم الهاتف / البريد الإلكتروني أو كلمة المرور غير صحيحة.${detailSuffix}`;
   }
   if (text.includes('user already registered') || text.includes('already exists')) {
     return 'هذا الحساب مسجّل مسبقاً. يرجى تسجيل الدخول بدلاً من إنشاء حساب جديد.';
@@ -2581,23 +2585,26 @@ export function mapCustomerAuthErrorMessage(
     return 'كلمة المرور غير مقبولة. يرجى تجربة كلمة مرور أخرى.';
   }
   if (text.includes('email not confirmed')) {
-    return 'يرجى تأكيد بريدك الإلكتروني أولاً عبر الرابط المرسل إليك، ثم تسجيل الدخول.';
+    return `يرجى تأكيد بريدك الإلكتروني أولاً عبر الرابط المرسل إليك، ثم تسجيل الدخول.${detailSuffix}`;
   }
   if (text.includes('invalid format') || text.includes('unable to validate email')) {
-    return 'يرجى إدخال بريد إلكتروني صحيح أو رقم هاتف عراقي مكون من 11 رقماً.';
+    return `يرجى إدخال بريد إلكتروني صحيح أو رقم هاتف عراقي مكون من 11 رقماً.${detailSuffix}`;
   }
   if (text.includes('too many requests') || text.includes('rate limit')) {
-    return 'تم تجاوز عدد المحاولات المسموح بها مؤقتاً. يرجى الانتظار قليلاً ثم المحاولة.';
+    return `تم تجاوز عدد المحاولات المسموح بها مؤقتاً. يرجى الانتظار قليلاً ثم المحاولة.${detailSuffix}`;
+  }
+  if (text.includes('invalid path specified in request url') || text.includes('pgrst125')) {
+    return `خطأ في مسار رابط الاتصال بقاعدة البيانات.${detailSuffix}`;
   }
   if (text.includes('network') || text.includes('fetch')) {
-    return 'تعذر الاتصال بالخادم. تأكد من اتصال الإنترنت وحاول مرة أخرى.';
+    return `تعذر الاتصال بالخادم. تأكد من اتصال الإنترنت وحاول مرة أخرى.${detailSuffix}`;
   }
   if (text.includes('signups not allowed')) {
-    return 'إنشاء الحسابات الجديدة موقوف مؤقتاً. يرجى المحاولة لاحقاً.';
+    return `إنشاء الحسابات الجديدة موقوف مؤقتاً. يرجى المحاولة لاحقاً.${detailSuffix}`;
   }
   return mode === 'signup'
-    ? 'تعذر إنشاء الحساب حالياً. يرجى التحقق من البيانات والمحاولة مرة أخرى.'
-    : 'تعذر تسجيل الدخول حالياً. يرجى التحقق من البيانات والمحاولة مرة أخرى.';
+    ? `تعذر إنشاء الحساب حالياً.${detailSuffix || ' يرجى التحقق من البيانات والمحاولة مرة أخرى.'}`
+    : `تعذر تسجيل الدخول حالياً.${detailSuffix || ' يرجى التحقق من البيانات والمحاولة مرة أخرى.'}`;
 }
 
 export async function fetchUserProfileDb(

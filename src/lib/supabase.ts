@@ -1,21 +1,55 @@
 import {createClient} from '@supabase/supabase-js';
 
-function cleanEnvValue(raw: unknown, fallback: string): string {
-  const cleaned = String(raw ?? '')
+const FALLBACK_SUPABASE_URL = 'https://ddpnckwcxfiytpryjryg.supabase.co';
+const FALLBACK_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_gNWOwW7uQtJMBPL5MSedpw_MgIjnecp';
+
+function cleanEnvValue(raw: unknown): string {
+  return String(raw ?? '')
     .trim()
     .replace(/^['"]|['"]$/g, '')
     .trim();
-  return cleaned || fallback;
 }
 
-export const SUPABASE_URL = cleanEnvValue(
-  import.meta.env.VITE_SUPABASE_URL,
-  'https://ddpnckwcxfiytpryjryg.supabase.co'
-).replace(/\/+$/, '');
+function normalizeSupabaseUrl(raw: unknown, fallback: string): string {
+  const cleaned = cleanEnvValue(raw);
+  if (!cleaned || /^(undefined|null)$/i.test(cleaned) || /^YOUR_/i.test(cleaned)) return fallback;
 
-export const SUPABASE_PUBLISHABLE_KEY = cleanEnvValue(
+  const withProtocol = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  try {
+    const parsed = new URL(withProtocol);
+    if (!parsed.hostname) return fallback;
+    // Strip accidental Supabase API subpaths (e.g. /rest/v1, /auth/v1, /storage/v1), query, and hash
+    const strippedPath = parsed.pathname
+      .replace(/\/+(rest|auth|storage|functions|realtime|graphql)\/v\d+.*$/i, '')
+      .replace(/\/+$/, '');
+    if (/(?:^|\.)supabase\.(co|in)$/i.test(parsed.hostname)) {
+      return parsed.origin;
+    }
+    return `${parsed.origin}${strippedPath}`.replace(/\/+$/, '');
+  } catch {
+    return (
+      withProtocol
+        .replace(/[?#].*$/, '')
+        .replace(/\/+(rest|auth|storage|functions|realtime|graphql)\/v\d+.*$/i, '')
+        .replace(/\/+$/, '') || fallback
+    );
+  }
+}
+
+function normalizeSupabaseKey(raw: unknown, fallback: string): string {
+  const cleaned = cleanEnvValue(raw).replace(/^Bearer\s+/i, '').trim();
+  if (!cleaned || /^(undefined|null)$/i.test(cleaned) || /^YOUR_/i.test(cleaned)) return fallback;
+  return cleaned;
+}
+
+export const SUPABASE_URL = normalizeSupabaseUrl(
+  import.meta.env.VITE_SUPABASE_URL,
+  FALLBACK_SUPABASE_URL
+);
+
+export const SUPABASE_PUBLISHABLE_KEY = normalizeSupabaseKey(
   import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-  'sb_publishable_gNWOwW7uQtJMBPL5MSedpw_MgIjnecp'
+  FALLBACK_SUPABASE_PUBLISHABLE_KEY
 );
 
 function createSafeAuthStorage() {

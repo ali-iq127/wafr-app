@@ -522,6 +522,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   const [customerMembershipsLoading, setCustomerMembershipsLoading] = useState(false);
   const customerAuthProfileRef = useRef<CustomerAuthProfile | null>(null);
   const activeSessionTokenRef = useRef<string | null>(null);
+  const customerSigningInRef = useRef(false);
   useEffect(() => {
     customerAuthProfileRef.current = customerAuthProfile;
   }, [customerAuthProfile]);
@@ -937,10 +938,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       if (!active) return;
       if (event === 'SIGNED_OUT') {
         setAuthUserProfile(null);
-        setCustomerAuthProfile(null);
+        if (!customerSigningInRef.current) {
+          setCustomerAuthProfile(null);
+        }
         return;
       }
       if ((event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.user) {
+        if (customerSigningInRef.current) return;
         void loadSessionProfile(session);
       }
     });
@@ -1100,25 +1104,68 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         authEmail = toCustomerAuthEmail(trimmed);
       }
 
+      customerSigningInRef.current = true;
       try {
+        // Isolate customer login from any active admin/owner/staff session (e.g. bluemoon@wafr.com or alialrihe12@gmail.com)
+        if (authUserProfile?.id) {
+          clearActiveSessionTokenLocal(authUserProfile.id);
+        }
+        activeSessionTokenRef.current = null;
+        setAuthUserProfile(null);
+        setAuthError(null);
+
+        try {
+          const {data: existingSess} = await supabase.auth.getSession();
+          const existingEmail = existingSess?.session?.user?.email?.trim().toLowerCase() || '';
+          if (existingSess?.session && existingEmail && existingEmail !== authEmail) {
+            await supabase.auth.signOut({scope: 'local'});
+          }
+        } catch {
+          // Proceed with sign-in attempt even if checking prior session fails
+        }
+
         const {data, error} = await supabase.auth.signInWithPassword({
           email: authEmail,
           password: normalizePasswordDigits(password),
         });
         if (error || !data.user) {
-          const isExpectedCredentialError =
-            error?.code === 'invalid_credentials' ||
-            error?.code === 'email_not_confirmed' ||
-            /invalid login credentials|email not confirmed/i.test(error?.message || '');
-          if (!isExpectedCredentialError) {
-            console.error('[WAFR CustomerAuth] signIn failed:', {
-              code: error?.code,
-              message: error?.message,
-            });
-          }
-          const message = mapCustomerAuthErrorMessage(error?.message, 'signin');
+          console.error('[WAFR CustomerAuth] signIn failed:', {
+            code: error?.code,
+            status: error?.status,
+            name: error?.name,
+            message: error?.message,
+            authEmail,
+          });
+          const message = mapCustomerAuthErrorMessage(error?.message, 'signin', {
+            code: error?.code,
+            status: error?.status,
+          });
           setCustomerAuthError(message);
           return {ok: false, message};
+        }
+
+        // Guard against logging in with an admin/owner/staff email into the customer portal
+        if (!isCustomerPhoneAliasEmail(data.user.email)) {
+          const {profile: staffProfile} = await fetchUserProfileDb(
+            data.user.id,
+            data.user.email,
+            data.session?.access_token,
+            {silentNotFound: true}
+          );
+          if (staffProfile) {
+            await supabase.auth.signOut({scope: 'local'});
+            setCustomerAuthProfile(null);
+            setAuthUserProfile(null);
+            const roleLabel =
+              staffProfile.role === 'admin'
+                ? 'مدير المنصة'
+                : staffProfile.role === 'owner'
+                  ? 'صاحب نشاط تجاري'
+                  : 'موظف/كاشير';
+            const message = `هذا البريد الإلكتروني مخصّص لحساب ${roleLabel} وليس لحساب الزبون. يرجى تسجيل الدخول برقم هاتف الزبون (07...) أو استخدام بوابة الإدارة/الشريك.`;
+            setCustomerAuthError(message);
+            return {ok: false, message};
+          }
         }
 
         const profile = buildCustomerAuthProfile(data.user);
@@ -1127,8 +1174,10 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         setAuthError(null);
         setCustomerAuthProfile(profile);
         setCustomerAuthError(null);
+
         const savedNav = !pendingQrCafeId ? readInitialCustomerNav(profile.id) : null;
         restoredNavUserIdRef.current = profile.id;
+        userNavigatedRef.current = true;
         if (!pendingQrCafeId && savedNav?.activeBusinessId) {
           setSelectedCustomerCafeId(savedNav.activeBusinessId);
           setSelectedCustomerBranchId(savedNav.activeBranchId ?? null);
@@ -1138,11 +1187,18 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           setSelectedCustomerBranchId(null);
           setRewardsSubView('catalog');
         }
-        await refreshFromSupabase(profile);
+
         const targetRoute = !pendingQrCafeId
-          ? customerTabToRoute(savedNav?.activeCustomerTab) || 'customer'
+          ? customerTabToRoute(savedNav?.activeCustomerTab) ||
+            (routeToCustomerTab(route) ? route : 'customer')
           : 'customer';
         setRouteRaw(targetRoute);
+
+        // Reload businesses + all customer memberships (e.g. كافيه المنصور & Blue moon perfume) right away
+        await refreshFromSupabase(profile);
+
+        // Keep user inside customer portal (never bounce back to landing)
+        setRouteRaw((curr) => (routeToCustomerTab(curr) ? curr : targetRoute));
         window.scrollTo({top: 0, behavior: 'smooth'});
         setToast({
           id: Date.now(),
@@ -1153,15 +1209,22 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         return {ok: true};
       } catch (err) {
         console.error('[WAFR CustomerAuth] unexpected sign-in error:', err);
-        const message = 'تعذر الاتصال بالخادم حالياً. يرجى المحاولة مرة أخرى.';
+        const detail = err instanceof Error ? err.message : String(err);
+        const message = detail
+          ? `تعذر الاتصال بالخادم حالياً (${detail}).`
+          : 'تعذر الاتصال بالخادم حالياً. يرجى المحاولة مرة أخرى.';
         setCustomerAuthError(message);
         return {ok: false, message};
+      } finally {
+        customerSigningInRef.current = false;
       }
     },
     [
+      authUserProfile?.id,
       buildCustomerAuthProfile,
       pendingQrCafeId,
       refreshFromSupabase,
+      route,
       setSelectedCustomerBranchId,
       setSelectedCustomerCafeId,
     ]
@@ -1220,9 +1283,14 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         if (error) {
           console.error('[WAFR CustomerAuth] signUp failed:', {
             code: error.code,
+            status: error.status,
             message: error.message,
+            authEmail,
           });
-          const message = mapCustomerAuthErrorMessage(error.message, 'signup');
+          const message = mapCustomerAuthErrorMessage(error.message, 'signup', {
+            code: error.code,
+            status: error.status,
+          });
           setCustomerAuthError(message);
           return {ok: false, message};
         }
