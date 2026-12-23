@@ -52,6 +52,7 @@ import {
   bindUserDeviceDb,
   buildBranchRecordsForCafe,
   clearActiveSessionTokenLocal,
+  compareVouchersNewestFirst,
   deleteCafeWithRelationsDb,
   deleteRewardFromSupabaseDb,
   deleteVoucherDb,
@@ -804,9 +805,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
                   recentIssuedVouchersRef.current.delete(key);
                 }
               }
-              nextVouchers = Array.from(byKey.values()).sort((a, b) =>
-                String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-              );
+              nextVouchers = Array.from(byKey.values()).sort(compareVouchersNewestFirst);
             } else {
               // Temporary/RLS SELECT failure: keep existing state + localStorage active cache intact
               prev.vouchers.forEach(upsertVoucher);
@@ -814,9 +813,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               for (const [, entry] of recentIssuedVouchersRef.current.entries()) {
                 upsertVoucher(entry.voucher);
               }
-              nextVouchers = Array.from(byKey.values()).sort((a, b) =>
-                String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-              );
+              nextVouchers = Array.from(byKey.values()).sort(compareVouchersNewestFirst);
             }
 
             return {
@@ -1787,9 +1784,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         }
       }
 
-      return Array.from(byKey.values()).sort((a, b) =>
-        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-      );
+      return Array.from(byKey.values()).sort(compareVouchersNewestFirst);
     },
     [customerAuthProfile, getCustomerAllIds, getCustomerRecordForCafe, state.customers, state.vouchers]
   );
@@ -1980,9 +1975,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         }
       }
 
-      const finalCafeVouchers = Array.from(mergedByKey.values()).sort((a, b) =>
-        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-      );
+      const finalCafeVouchers = Array.from(mergedByKey.values()).sort(compareVouchersNewestFirst);
 
       // Sync localStorage cache: stores active vouchers only, strips any redeemed/expired codes
       syncActiveVouchersLocalCacheForCafe(cleanedCafeId, finalCafeVouchers);
@@ -2019,9 +2012,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
         return {
           ...prev,
-          vouchers: Array.from(nextByKey.values()).sort((a, b) =>
-            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-          ),
+          vouchers: Array.from(nextByKey.values()).sort(compareVouchersNewestFirst),
         };
       });
 
@@ -3191,6 +3182,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         qrPayload: `WAFR|STAMP|${code}|${merchant?.shortCode || 'WFR'}|FREE`,
         pointsUsed: 0,
         createdAt: `${date} ${time}`,
+        createdAtIso: issuedAtIso,
         expiresAt: expiryDate,
         status: 'جاهز للاستخدام',
         lifecycleStatus: 'active',
@@ -3483,6 +3475,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         qrPayload: `WAFR|${mode === 'voucher' ? 'VOUCHER' : 'POINTS'}|${code}|${merchant?.shortCode || 'WFR'}|${pointsToDeduct}`,
         pointsUsed: pointsToDeduct,
         createdAt: `${date} ${time}`,
+        createdAtIso: issuedAtIso,
         expiresAt,
         status: 'جاهز للاستخدام',
         lifecycleStatus: 'active',
@@ -3721,6 +3714,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         qrPayload: `WAFR|VOUCHER|${code}|${merchant.shortCode || 'WFR'}|${targetPoints}`,
         pointsUsed: targetPoints,
         createdAt: `${date} ${time}`,
+        createdAtIso: issuedAtIso,
         expiresAt,
         status: 'جاهز للاستخدام',
         lifecycleStatus: 'active',
@@ -5975,6 +5969,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         qrPayload: `WAFR|BIRTHDAY|${code}|${merchant.shortCode || 'WFR'}|${year}`,
         pointsUsed: 0,
         createdAt: `${date} ${time}`,
+        createdAtIso: issuedAtIso,
         expiresAt,
         status: 'جاهز للاستخدام',
         lifecycleStatus: 'active',

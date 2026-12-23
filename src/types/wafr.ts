@@ -190,6 +190,7 @@ export interface ActiveVoucher {
   qrPayload: string;
   pointsUsed: number;
   createdAt: string;
+  createdAtIso?: string;
   expiresAt: string;
   status: 'جاهز للاستخدام' | 'تم الاستخدام';
   lifecycleStatus?: 'active' | 'redeemed' | 'expired';

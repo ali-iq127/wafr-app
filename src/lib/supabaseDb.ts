@@ -592,6 +592,25 @@ export function mapDbClaimCode(
   };
 }
 
+export function compareVouchersNewestFirst(a: ActiveVoucher, b: ActiveVoucher): number {
+  const parseTs = (v: ActiveVoucher): number => {
+    const raw = String(v.createdAtIso || v.createdAt || '').trim();
+    if (!raw) return 0;
+    const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T');
+    const ms = Date.parse(normalized);
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const tsA = parseTs(a);
+  const tsB = parseTs(b);
+  if (tsA !== tsB) return tsB - tsA;
+
+  const strA = String(a.createdAtIso || a.createdAt || '').trim();
+  const strB = String(b.createdAtIso || b.createdAt || '').trim();
+  if (strA !== strB) return strB.localeCompare(strA);
+
+  return String(b.id || '').localeCompare(String(a.id || ''), undefined, {numeric: true});
+}
+
 export function mapDbVoucher(
   row: DbVoucherRow,
   merchantsById: Map<string, Merchant>
@@ -662,6 +681,7 @@ export function mapDbVoucher(
     qrPayload: `WAFR|${(row.voucher_type || 'VOUCHER').toUpperCase()}|${code || row.id}|${merchant?.shortCode || 'WFR'}`,
     pointsUsed: resolvedPointsUsed,
     createdAt: issuedAt ? issuedAt.slice(0, 16).replace('T', ' ') : '',
+    createdAtIso: (row.created_at || row.issued_at || '').trim() || undefined,
     expiresAt:
       row.expires_at?.slice(0, 10) ||
       new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
@@ -1568,15 +1588,20 @@ export async function fetchAllFromSupabase(): Promise<HydratedSupabaseData> {
   const merchantsById = new Map(merchants.map((m) => [m.id, m]));
 
   // Load dependent tables concurrently; skip `rewards` table once detected absent
-  const [customersRes, claimCodesRes, vouchersRes, txRes, rewardsRes] = await Promise.all([
+  const [customersRes, claimCodesRes, initialVouchersRes, txRes, rewardsRes] = await Promise.all([
     supabase.from('customers').select('*'),
     supabase.from('claim_codes').select('*'),
-    supabase.from('vouchers').select('*'),
+    supabase.from('vouchers').select('*').order('created_at', {ascending: false}),
     supabase.from('transactions').select('*'),
     rewardsTableAvailable === false
       ? Promise.resolve({data: null, error: null})
       : supabase.from('rewards').select('*'),
   ]);
+  const vouchersRes =
+    initialVouchersRes.error &&
+    (initialVouchersRes.error.code === '42703' || initialVouchersRes.error.code === 'PGRST204')
+      ? await supabase.from('vouchers').select('*')
+      : initialVouchersRes;
 
   const customers = ((customersRes.data || []) as DbCustomerRow[]).map(mapDbCustomerToProfile);
   const customersById = new Map(customers.map((c) => [c.id, c]));
@@ -1600,9 +1625,9 @@ export async function fetchAllFromSupabase(): Promise<HydratedSupabaseData> {
       hint: vouchersRes.error.hint,
     });
   }
-  const vouchers = ((vouchersRes.data || []) as DbVoucherRow[]).map((r) =>
-    mapDbVoucher(r, merchantsById)
-  );
+  const vouchers = ((vouchersRes.data || []) as DbVoucherRow[])
+    .map((r) => mapDbVoucher(r, merchantsById))
+    .sort(compareVouchersNewestFirst);
   const transactions = ((txRes.data || []) as DbTransactionRow[]).map((r) =>
     mapDbTransaction(r, merchantsById, customersById)
   );
@@ -4140,17 +4165,37 @@ export async function fetchVouchersForCustomerDb(params: {
       }
     });
 
-    return Array.from(byKey.values()).sort((a, b) =>
-      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-    );
+    return Array.from(byKey.values()).sort(compareVouchersNewestFirst);
   };
 
-  // Query 1: Refresh by cafe_id (RLS scopes to authorized rows; client-side filter enforces strict customer isolation)
-  let primaryRes = await supabase.from('vouchers').select('*').eq('cafe_id', cleanedCafeId);
+  // Query 1: Refresh by cafe_id ordered newest-first (RLS scopes to authorized rows; client-side filter enforces strict customer isolation)
+  let primaryRes = await supabase
+    .from('vouchers')
+    .select('*')
+    .eq('cafe_id', cleanedCafeId)
+    .order('created_at', {ascending: false});
 
-  // If cafe_id filter returns 42703 (missing column), fallback to business_id
-  if (primaryRes.error && primaryRes.error.code === '42703') {
-    primaryRes = await supabase.from('vouchers').select('*').eq('business_id', cleanedCafeId);
+  // Handle missing created_at or cafe_id column (42703 / PGRST204)
+  if (
+    primaryRes.error &&
+    (primaryRes.error.code === '42703' || primaryRes.error.code === 'PGRST204')
+  ) {
+    const errMsg = String(primaryRes.error.message || '').toLowerCase();
+    if (errMsg.includes('created_at')) {
+      primaryRes = await supabase.from('vouchers').select('*').eq('cafe_id', cleanedCafeId);
+    } else {
+      primaryRes = await supabase
+        .from('vouchers')
+        .select('*')
+        .eq('business_id', cleanedCafeId)
+        .order('created_at', {ascending: false});
+      if (
+        primaryRes.error &&
+        (primaryRes.error.code === '42703' || primaryRes.error.code === 'PGRST204')
+      ) {
+        primaryRes = await supabase.from('vouchers').select('*').eq('business_id', cleanedCafeId);
+      }
+    }
   }
 
   // If RLS rejects broad cafe query (42501) and we have explicit customer UUIDs, retry narrowed by customer_id
@@ -4160,16 +4205,23 @@ export async function fetchVouchersForCustomerDb(params: {
       /row-level security|permission denied/i.test(primaryRes.error.message || '')) &&
     validCustomerIds.length > 0
   ) {
-    const narrowed = await supabase
+    let narrowed = await supabase
       .from('vouchers')
       .select('*')
       .eq('cafe_id', cleanedCafeId)
-      .in('customer_id', validCustomerIds);
-    if (!narrowed.error) {
-      primaryRes = narrowed;
-    } else {
-      primaryRes = narrowed;
+      .in('customer_id', validCustomerIds)
+      .order('created_at', {ascending: false});
+    if (
+      narrowed.error &&
+      (narrowed.error.code === '42703' || narrowed.error.code === 'PGRST204')
+    ) {
+      narrowed = await supabase
+        .from('vouchers')
+        .select('*')
+        .eq('cafe_id', cleanedCafeId)
+        .in('customer_id', validCustomerIds);
     }
+    primaryRes = narrowed;
   }
 
   if (primaryRes.error) {
@@ -4193,10 +4245,17 @@ export async function fetchVouchersForCustomerDb(params: {
   // If cafe_id query succeeded with 0 rows AND we have known customer UUIDs, also check by customer_id alone
   // in case a voucher row stores a differently formatted cafe_id/business_id or null cafe_id.
   if (allRows.length === 0 && validCustomerIds.length > 0) {
-    const byCust = await supabase
+    let byCust = await supabase
       .from('vouchers')
       .select('*')
-      .in('customer_id', validCustomerIds);
+      .in('customer_id', validCustomerIds)
+      .order('created_at', {ascending: false});
+    if (
+      byCust.error &&
+      (byCust.error.code === '42703' || byCust.error.code === 'PGRST204')
+    ) {
+      byCust = await supabase.from('vouchers').select('*').in('customer_id', validCustomerIds);
+    }
     if (!byCust.error && Array.isArray(byCust.data) && byCust.data.length > 0) {
       const mergedRows = (byCust.data as DbVoucherRow[]).filter((row) => {
         const rCafe = String(row.cafe_id || row.business_id || '').trim().toLowerCase();
@@ -4247,9 +4306,14 @@ function writeRawVouchersCache(cafeId: string, vouchers: ActiveVoucher[]): void 
   const key = `${VOUCHERS_CACHE_PREFIX}${String(cafeId || '').trim().toLowerCase()}`;
   if (!cafeId || typeof window === 'undefined') return;
   try {
-    const activeOnly = vouchers.filter(
-      (v) => v.status === 'جاهز للاستخدام' && v.lifecycleStatus !== 'redeemed' && v.lifecycleStatus !== 'expired'
-    );
+    const activeOnly = vouchers
+      .filter(
+        (v) =>
+          v.status === 'جاهز للاستخدام' &&
+          v.lifecycleStatus !== 'redeemed' &&
+          v.lifecycleStatus !== 'expired'
+      )
+      .sort(compareVouchersNewestFirst);
     if (activeOnly.length === 0) {
       window.localStorage.removeItem(key);
       return;
