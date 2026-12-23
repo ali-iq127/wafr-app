@@ -1,4 +1,5 @@
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import {
   AlertCircle,
   CreditCard,
@@ -88,6 +89,25 @@ export function MerchantDashboardPage() {
 
   // New Reward modal state
   const [newRewardModalOpen, setNewRewardModalOpen] = useState(false);
+  const newRewardBodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!newRewardModalOpen) return;
+    if (newRewardBodyRef.current) {
+      newRewardBodyRef.current.scrollTop = 0;
+    }
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNewRewardModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [newRewardModalOpen]);
   const [newRewardTitle, setNewRewardTitle] = useState('');
   const [newRewardCategory, setNewRewardCategory] = useState<RewardItem['category']>('مشروبات');
   const [newRewardPoints, setNewRewardPoints] = useState('500');
@@ -708,41 +728,53 @@ export function MerchantDashboardPage() {
         </>
       )}
 
-      {/* New Reward Modal (with Image Upload / URL / Presets) */}
-      {newRewardModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-[#040914]/60 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setNewRewardModalOpen(false)}
-        >
+      {/* New Reward Modal (Portal rendered with pinned header/footer and internal scroll) */}
+      {newRewardModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white rounded-2xl p-6 animate-modal-enter shadow-xl"
-            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`إضافة مكافأة جديدة لـ ${activeMerchant.name}`}
+            className="fixed inset-0 z-[120] bg-[#040914]/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-6"
+            onClick={() => setNewRewardModalOpen(false)}
           >
-            <div className="flex items-center justify-between mb-5">
-              <div>
-                <h3 className="text-lg font-bold text-[#071022]">
-                  إضافة مكافأة جديدة لـ {activeMerchant.name}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  اختر اسماً وصورة للمكافأة لتظهر مباشرة في كتالوج الزبائن
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setNewRewardModalOpen(false)}
-                className="w-9 h-9 rounded-lg hover:bg-slate-100 flex items-center justify-center cursor-pointer shrink-0"
-                aria-label="إغلاق"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={(e) => void handleCreateNewReward(e)} className="space-y-5">
-              {newRewardError && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
-                  {newRewardError}
+            <div
+              className="w-full sm:max-w-2xl max-h-[88dvh] bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-modal-enter"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="shrink-0 flex items-center justify-between gap-3 px-5 pt-4 pb-3.5 border-b border-slate-100 bg-white">
+                <div>
+                  <h3 className="text-lg font-bold text-[#071022]">
+                    إضافة مكافأة جديدة لـ {activeMerchant.name}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    اختر اسماً وصورة للمكافأة لتظهر مباشرة في كتالوج الزبائن
+                  </p>
                 </div>
-              )}
+                <button
+                  type="button"
+                  onClick={() => setNewRewardModalOpen(false)}
+                  className="w-9 h-9 rounded-lg hover:bg-slate-100 flex items-center justify-center cursor-pointer shrink-0"
+                  aria-label="إغلاق"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => void handleCreateNewReward(e)}
+                className="flex flex-col flex-1 min-h-0"
+              >
+                <div
+                  ref={newRewardBodyRef}
+                  className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-4 space-y-5"
+                >
+                  {newRewardError && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+                      {newRewardError}
+                    </div>
+                  )}
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start">
                 <div className="sm:col-span-5 aspect-[4/3] rounded-xl overflow-hidden bg-[#071022]">
                   <SafeImage
@@ -856,26 +888,29 @@ export function MerchantDashboardPage() {
                 />
               </div>
 
-              <div className="pt-2 flex gap-2">
-                <button
-                  type="submit"
-                  disabled={newRewardSubmitting}
-                  className="flex-1 h-11 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
-                >
-                  {newRewardSubmitting ? 'جارٍ الحفظ...' : 'حفظ وإضافة للكتالوج'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNewRewardModalOpen(false)}
-                  className="px-5 h-11 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 cursor-pointer"
-                >
-                  إلغاء
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+                </div>
+
+                <div className="shrink-0 px-5 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:pb-4 border-t border-slate-100 bg-white flex gap-2">
+                  <button
+                    type="submit"
+                    disabled={newRewardSubmitting}
+                    className="flex-1 h-11 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+                  >
+                    {newRewardSubmitting ? 'جارٍ الحفظ...' : 'حفظ وإضافة للكتالوج'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewRewardModalOpen(false)}
+                    className="px-5 h-11 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
 
       {/* New Campaign Modal */}
       {campaignModalOpen && (

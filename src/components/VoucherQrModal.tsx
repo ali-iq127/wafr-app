@@ -69,20 +69,17 @@ export function VoucherQrModal({
       role="dialog"
       aria-modal="true"
       aria-label={`رمز QR لقسيمة ${voucher.title}`}
-      className="fixed inset-0 z-[100] bg-[#040914]/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-5"
+      className="fixed inset-0 z-[100] bg-[#040914]/75 backdrop-blur-xs flex items-center justify-center px-4 pt-4 pb-[calc(env(safe-area-inset-bottom)+4.25rem)] sm:p-6"
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-sm bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl px-5 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:p-6 text-center space-y-4 max-h-[92dvh] overflow-y-auto animate-modal-enter"
+        className="w-full max-w-sm bg-white rounded-3xl shadow-2xl px-5 py-4 sm:p-6 text-center space-y-3 sm:space-y-4 max-h-[calc(100dvh-6rem)] overflow-y-auto overscroll-contain animate-modal-enter"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Mobile bottom-sheet handle */}
-        <div className="w-10 h-1 rounded-full bg-slate-200 mx-auto sm:hidden" aria-hidden="true" />
-
         {/* Header */}
         <div className="flex items-start justify-between text-right gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-12 h-12 rounded-xl overflow-hidden border border-slate-200 bg-[#071022] shrink-0">
+            <div className="w-11 h-11 rounded-xl overflow-hidden border border-slate-200 bg-[#071022] shrink-0">
               <SafeImage
                 src={voucher.imageUrl || fallbackImageUrl}
                 alt={voucher.title}
@@ -130,8 +127,8 @@ export function VoucherQrModal({
         </div>
 
         {/* QR Code Frame */}
-        <div className="p-3.5 bg-white border-2 border-[#071022]/10 rounded-2xl inline-flex items-center justify-center shadow-xs mx-auto">
-          <QrMatrix value={voucher.qrPayload || voucher.code} size={208} />
+        <div className="p-3 bg-white border-2 border-[#071022]/10 rounded-2xl inline-flex items-center justify-center shadow-xs mx-auto">
+          <QrMatrix value={voucher.qrPayload || voucher.code} size={184} />
         </div>
 
         {/* Voucher Code & Expiry */}

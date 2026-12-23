@@ -1,4 +1,5 @@
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import {
   Award,
   Coins,
@@ -46,6 +47,28 @@ export function MerchantRewardsCatalogSection({
   const [editingReward, setEditingReward] = useState<RewardItem | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const modalBodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    if (modalBodyRef.current) {
+      modalBodyRef.current.scrollTop = 0;
+    }
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setModalOpen(false);
+        setEditingReward(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [modalOpen]);
 
   // Form state
   const [title, setTitle] = useState('');
@@ -408,53 +431,67 @@ export function MerchantRewardsCatalogSection({
         </div>
       )}
 
-      {/* Add / Edit Reward Modal */}
-      {modalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-[#040914]/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
-          onClick={() => {
-            setModalOpen(false);
-            resetForm();
-          }}
-        >
+      {/* Add / Edit Reward Modal (Portal rendered with pinned header/footer and internal scroll) */}
+      {modalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className="w-full max-w-2xl max-h-[92vh] overflow-y-auto bg-white rounded-2xl p-5 sm:p-6 shadow-2xl my-auto animate-modal-enter"
-            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingReward ? 'تعديل المكافأة' : 'إضافة مكافأة جديدة'}
+            className="fixed inset-0 z-[120] bg-[#040914]/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-6"
+            onClick={() => {
+              setModalOpen(false);
+              resetForm();
+            }}
           >
-            <div className="flex items-start justify-between gap-3 mb-5">
-              <div>
-                <h3 className="text-lg font-bold text-[#071022]">
-                  {editingReward
-                    ? rewardRole === 'primary'
-                      ? 'تعديل المكافأة الأساسية'
-                      : 'تعديل المكافأة'
-                    : rewardRole === 'primary'
-                      ? 'إضافة مكافأة أساسية جديدة'
-                      : 'إضافة مكافأة جديدة'}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  تظهر هذه المكافأة حصراً لزبائن {merchant.name} داخل المحفظة الرقمية
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setModalOpen(false);
-                  resetForm();
-                }}
-                aria-label="إغلاق"
-                className="w-9 h-9 rounded-lg hover:bg-slate-100 flex items-center justify-center cursor-pointer shrink-0"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-              {formError && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
-                  {formError}
+            <div
+              className="w-full sm:max-w-2xl max-h-[88dvh] bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-modal-enter"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Pinned Header */}
+              <div className="shrink-0 flex items-start justify-between gap-3 px-5 pt-4 pb-3.5 border-b border-slate-100 bg-white">
+                <div>
+                  <h3 className="text-lg font-bold text-[#071022]">
+                    {editingReward
+                      ? rewardRole === 'primary'
+                        ? 'تعديل المكافأة الأساسية'
+                        : 'تعديل المكافأة'
+                      : rewardRole === 'primary'
+                        ? 'إضافة مكافأة أساسية جديدة'
+                        : 'إضافة مكافأة جديدة'}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    تظهر هذه المكافأة حصراً لزبائن {merchant.name} داخل المحفظة الرقمية
+                  </p>
                 </div>
-              )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModalOpen(false);
+                    resetForm();
+                  }}
+                  aria-label="إغلاق"
+                  className="w-9 h-9 rounded-lg hover:bg-slate-100 flex items-center justify-center cursor-pointer shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => void handleSubmit(e)}
+                className="flex flex-col flex-1 min-h-0"
+              >
+                {/* Internally Scrollable Body */}
+                <div
+                  ref={modalBodyRef}
+                  className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-4 space-y-4"
+                >
+                  {formError && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+                      {formError}
+                    </div>
+                  )}
 
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start">
                 <div className="sm:col-span-5 aspect-[4/3] rounded-xl overflow-hidden bg-[#071022]">
@@ -737,38 +774,41 @@ export function MerchantRewardsCatalogSection({
                 />
               </label>
 
-              {/* Submit */}
-              <div className="pt-2 flex items-center justify-end gap-2">
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
-                >
-                  {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                  <span>
-                    {submitting
-                      ? 'جارٍ الحفظ...'
-                      : editingReward
-                        ? 'حفظ التعديلات'
-                        : 'إضافة المكافأة'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => {
-                    setModalOpen(false);
-                    resetForm();
-                  }}
-                  className="h-11 px-5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700 cursor-pointer"
-                >
-                  إلغاء
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+                </div>
+
+                {/* Pinned Footer */}
+                <div className="shrink-0 px-5 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:pb-4 border-t border-slate-100 bg-white flex items-center justify-end gap-2">
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+                  >
+                    {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>
+                      {submitting
+                        ? 'جارٍ الحفظ...'
+                        : editingReward
+                          ? 'حفظ التعديلات'
+                          : 'إضافة المكافأة'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => {
+                      setModalOpen(false);
+                      resetForm();
+                    }}
+                    className="h-11 px-5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700 cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
