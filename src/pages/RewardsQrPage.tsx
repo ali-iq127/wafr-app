@@ -153,7 +153,19 @@ export function RewardsQrPage() {
     cafeCustomer?.memberCode ||
     `WFR-${(selectedCafe.shortCode || 'USR').slice(0, 3)}-${(customerAuthProfile.phone || customerAuthProfile.id).slice(-4).toUpperCase()}`;
   const cafeVouchers = getCustomerVouchersForCafe(selectedCafe.id);
-  const readyVouchersCount = cafeVouchers.filter((v) => v.status === 'جاهز للاستخدام').length;
+  const activeVouchers = cafeVouchers.filter(
+    (v) =>
+      v.status === 'جاهز للاستخدام' &&
+      v.lifecycleStatus !== 'redeemed' &&
+      v.lifecycleStatus !== 'expired'
+  );
+  const archivedVouchers = cafeVouchers.filter(
+    (v) =>
+      v.status === 'تم الاستخدام' ||
+      v.lifecycleStatus === 'redeemed' ||
+      v.lifecycleStatus === 'expired'
+  );
+  const readyVouchersCount = activeVouchers.length;
   const resolvedRewardsResult =
     cafeRewardsResult ?? getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
   const {mergedRewards: cafeRewards} = resolvedRewardsResult;
@@ -463,11 +475,11 @@ export function RewardsQrPage() {
 
       {/* Active & Used Vouchers */}
       {view === 'vouchers' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-          {cafeVouchers.length === 0 ? (
-            <div className="md:col-span-2 bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-3">
+        <div className="space-y-6">
+          {activeVouchers.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-3">
               <p className="text-sm text-slate-600">
-                لا توجد قسائم مصدرة لك في {selectedCafe.name} حتى الآن.
+                لا توجد قسائم فعّالة لك في {selectedCafe.name} حالياً.
               </p>
               <button
                 type="button"
@@ -478,17 +490,16 @@ export function RewardsQrPage() {
               </button>
             </div>
           ) : (
-            cafeVouchers.map((voucher) => {
-              const isReady = voucher.status === 'جاهز للاستخدام';
-              return (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              {activeVouchers.map((voucher) => (
                 <div
-                  key={voucher.id}
+                  key={voucher.code || voucher.id}
                   className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 flex items-center justify-between gap-3.5"
                 >
                   <div className="flex items-center gap-3.5 min-w-0">
                     <div className="w-16 h-16 rounded-xl overflow-hidden border border-slate-200 bg-[#071022] shrink-0">
                       <SafeImage
-                        src={voucher.imageUrl}
+                        src={voucher.imageUrl || selectedCafe.rewardImageUrl}
                         alt={voucher.title}
                         fallbackIcon="gift"
                         compact
@@ -496,11 +507,7 @@ export function RewardsQrPage() {
                       />
                     </div>
                     <div className="min-w-0 space-y-1">
-                      <p
-                        className={`text-xs font-semibold ${
-                          isReady ? 'text-emerald-700' : 'text-slate-400'
-                        }`}
-                      >
+                      <p className="text-xs font-semibold text-emerald-700">
                         {voucher.status}
                       </p>
                       <h3 className="text-sm sm:text-base font-bold text-[#071022] truncate">
@@ -521,18 +528,64 @@ export function RewardsQrPage() {
                       setCountdown(180);
                       setActivePass(voucher);
                     }}
-                    className={`inline-flex flex-col items-center justify-center gap-1 w-20 h-20 rounded-xl shrink-0 cursor-pointer transition-colors ${
-                      isReady
-                        ? 'bg-[#071022] hover:bg-[#0F2144] text-white'
-                        : 'bg-slate-100 text-slate-400'
-                    }`}
+                    className="inline-flex flex-col items-center justify-center gap-1 w-20 h-20 rounded-xl shrink-0 cursor-pointer transition-colors bg-[#071022] hover:bg-[#0F2144] text-white"
                   >
                     <QrCode className="w-6 h-6" />
                     <span className="text-[11px] font-medium">عرض QR</span>
                   </button>
                 </div>
-              );
-            })
+              ))}
+            </div>
+          )}
+
+          {archivedVouchers.length > 0 && (
+            <div className="space-y-3 pt-2 border-t border-slate-200">
+              <h3 className="text-sm font-bold text-slate-500">قسائم مستخدمة أو منتهية</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {archivedVouchers.map((voucher) => {
+                  const isExpired = voucher.lifecycleStatus === 'expired';
+                  return (
+                    <div
+                      key={voucher.code || voucher.id}
+                      className="bg-slate-50 rounded-2xl border border-slate-200 p-4 flex items-center justify-between gap-3 opacity-80"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-12 h-12 rounded-xl overflow-hidden border border-slate-200 bg-slate-200 shrink-0 grayscale">
+                          <SafeImage
+                            src={voucher.imageUrl || selectedCafe.rewardImageUrl}
+                            alt={voucher.title}
+                            fallbackIcon="gift"
+                            compact
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="text-[11px] font-semibold text-slate-500">
+                            {isExpired ? 'منتهية الصلاحية' : 'تم الاستخدام'}
+                          </p>
+                          <h4 className="text-sm font-bold text-slate-600 truncate">
+                            {voucher.title}
+                          </h4>
+                          <p className="font-mono text-[11px] text-slate-500 tabular-nums" dir="ltr">
+                            {voucher.code}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCountdown(180);
+                          setActivePass(voucher);
+                        }}
+                        className="px-3 py-2 rounded-lg bg-slate-200/80 text-slate-600 text-[11px] font-semibold shrink-0 cursor-pointer"
+                      >
+                        التفاصيل
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           )}
         </div>
       )}

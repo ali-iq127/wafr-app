@@ -215,7 +215,12 @@ export function CustomerWalletPage() {
 
   // Step 3: Isolated single-business wallet view (strictly scoped by selectedCafe.id)
   const cafeVouchers = getCustomerVouchersForCafe(selectedCafe.id);
-  const readyVouchers = cafeVouchers.filter((v) => v.status === 'جاهز للاستخدام');
+  const readyVouchers = cafeVouchers.filter(
+    (v) =>
+      v.status === 'جاهز للاستخدام' &&
+      v.lifecycleStatus !== 'redeemed' &&
+      v.lifecycleStatus !== 'expired'
+  );
   const customerTransactions = getCustomerTransactionsForCafe(selectedCafe.id).slice(0, 8);
   const cafeStampCards = stampCards.filter((card) => card.merchantId === selectedCafe.id);
   const cafeRewardsResult =

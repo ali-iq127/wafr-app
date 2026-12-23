@@ -46,7 +46,11 @@ export function VoucherQrModal({
 
   if (!voucher || typeof document === 'undefined') return null;
 
-  const isReady = voucher.status === 'جاهز للاستخدام';
+  const isExpired = voucher.lifecycleStatus === 'expired';
+  const isReady =
+    voucher.status === 'جاهز للاستخدام' &&
+    voucher.lifecycleStatus !== 'redeemed' &&
+    !isExpired;
 
   const handleCopyCode = async () => {
     if (onCopy) {
@@ -117,7 +121,7 @@ export function VoucherQrModal({
                 : 'bg-slate-100 text-slate-500 border border-slate-200'
             }`}
           >
-            {isReady ? 'فعّالة · جاهز للاستخدام' : 'مستخدمة'}
+            {isReady ? 'فعّالة · جاهز للاستخدام' : isExpired ? 'منتهية الصلاحية' : 'مستخدمة'}
           </span>
           {voucher.pointsUsed > 0 && (
             <span className="text-slate-500 tabular-nums">

@@ -396,6 +396,8 @@ export interface DbVoucherRow {
   status?: string | null;
   issued_at?: string | null;
   redeemed_at?: string | null;
+  reward_id?: string | null;
+  points_cost?: number | null;
   // Optional legacy aliases kept read-only for compatibility
   code?: string | null;
   title?: string | null;
@@ -614,6 +616,12 @@ export function mapDbVoucher(
     merchant?.rewardImageUrl ||
     getPresetImageForRewardTitle(title);
   const issuedAt = row.issued_at || row.created_at || '';
+  const redeemedAtRaw = typeof row.redeemed_at === 'string' ? row.redeemed_at.trim() : '';
+  const hasRedeemedAt = Boolean(
+    redeemedAtRaw &&
+      redeemedAtRaw.toLowerCase() !== 'null' &&
+      redeemedAtRaw.toLowerCase() !== 'undefined'
+  );
   const rawStatus = String(row.status || '').trim().toLowerCase();
   const isRedeemed =
     rawStatus === 'redeemed' ||
@@ -621,13 +629,27 @@ export function mapDbVoucher(
     rawStatus === 'completed' ||
     rawStatus === 'تم الاستخدام' ||
     rawStatus === 'مستخدم' ||
-    Boolean(row.redeemed_at);
+    hasRedeemedAt;
+  const isExpired =
+    !isRedeemed &&
+    (rawStatus === 'expired' || rawStatus === 'منتهية' || rawStatus === 'منتهي');
+  const lifecycleStatus: ActiveVoucher['lifecycleStatus'] = isRedeemed
+    ? 'redeemed'
+    : isExpired
+      ? 'expired'
+      : 'active';
   const customerPhone = String(row.customer_phone || row.phone || '').trim() || undefined;
   const customerEmail = String(row.customer_email || row.email || '').trim().toLowerCase() || undefined;
   const userId = String(row.user_id || '').trim() || undefined;
+  const resolvedPointsUsed =
+    typeof row.points_used === 'number'
+      ? row.points_used
+      : typeof row.points_cost === 'number'
+        ? row.points_cost
+        : 0;
   return {
     id: String(row.id),
-    rewardId: String(row.id),
+    rewardId: row.reward_id ? String(row.reward_id).trim() : String(row.id),
     merchantId: rawCafeId || undefined,
     customerId: row.customer_id ? String(row.customer_id).trim() : undefined,
     customerPhone,
@@ -638,13 +660,14 @@ export function mapDbVoucher(
     imageUrl,
     code,
     qrPayload: `WAFR|${(row.voucher_type || 'VOUCHER').toUpperCase()}|${code || row.id}|${merchant?.shortCode || 'WFR'}`,
-    pointsUsed: typeof row.points_used === 'number' ? row.points_used : 0,
+    pointsUsed: resolvedPointsUsed,
     createdAt: issuedAt ? issuedAt.slice(0, 16).replace('T', ' ') : '',
     expiresAt:
       row.expires_at?.slice(0, 10) ||
       new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
     status: isRedeemed ? 'تم الاستخدام' : 'جاهز للاستخدام',
-    usedAt: row.redeemed_at?.slice(0, 16).replace('T', ' ') || undefined,
+    lifecycleStatus,
+    usedAt: hasRedeemedAt ? redeemedAtRaw.slice(0, 16).replace('T', ' ') : undefined,
   };
 }
 
@@ -4204,6 +4227,133 @@ export async function fetchVouchersForCustomerDb(params: {
   return {data: mapped, ok: true};
 }
 
+const VOUCHERS_CACHE_PREFIX = 'wafr_active_vouchers_v1:';
+const missingVoucherColumns = new Set<string>();
+
+function readRawVouchersCache(cafeId: string): ActiveVoucher[] {
+  const key = `${VOUCHERS_CACHE_PREFIX}${String(cafeId || '').trim().toLowerCase()}`;
+  if (!cafeId || typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as ActiveVoucher[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRawVouchersCache(cafeId: string, vouchers: ActiveVoucher[]): void {
+  const key = `${VOUCHERS_CACHE_PREFIX}${String(cafeId || '').trim().toLowerCase()}`;
+  if (!cafeId || typeof window === 'undefined') return;
+  try {
+    const activeOnly = vouchers.filter(
+      (v) => v.status === 'جاهز للاستخدام' && v.lifecycleStatus !== 'redeemed' && v.lifecycleStatus !== 'expired'
+    );
+    if (activeOnly.length === 0) {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    window.localStorage.setItem(key, JSON.stringify(activeOnly.slice(0, 100)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function readActiveVouchersLocalCache(cafeId?: string): ActiveVoucher[] {
+  if (typeof window === 'undefined') return [];
+  if (cafeId) return readRawVouchersCache(cafeId);
+  const collected: ActiveVoucher[] = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (!k || !k.startsWith(VOUCHERS_CACHE_PREFIX)) continue;
+      const raw = window.localStorage.getItem(k);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        collected.push(...(parsed as ActiveVoucher[]));
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return collected;
+}
+
+export function saveActiveVoucherLocalCache(voucher: ActiveVoucher): void {
+  const cafeId = String(voucher.merchantId || '').trim();
+  if (!cafeId) return;
+  const current = readRawVouchersCache(cafeId);
+  const normCode = String(voucher.code || '').trim().toUpperCase();
+  const next = [
+    voucher,
+    ...current.filter((v) => {
+      const existingCode = String(v.code || '').trim().toUpperCase();
+      if (normCode && existingCode) return existingCode !== normCode;
+      return String(v.id || '').trim().toLowerCase() !== String(voucher.id || '').trim().toLowerCase();
+    }),
+  ];
+  writeRawVouchersCache(cafeId, next);
+}
+
+export function removeActiveVoucherLocalCache(code: string, cafeId?: string): void {
+  const normCode = String(code || '').trim().toUpperCase();
+  if (!normCode || typeof window === 'undefined') return;
+  const removeFromKey = (targetCafeId: string) => {
+    const current = readRawVouchersCache(targetCafeId);
+    const filtered = current.filter(
+      (v) => String(v.code || '').trim().toUpperCase() !== normCode
+    );
+    if (filtered.length !== current.length) {
+      writeRawVouchersCache(targetCafeId, filtered);
+    }
+  };
+  if (cafeId) {
+    removeFromKey(cafeId);
+    return;
+  }
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(VOUCHERS_CACHE_PREFIX)) keys.push(k);
+    }
+    keys.forEach((k) => removeFromKey(k.slice(VOUCHERS_CACHE_PREFIX.length)));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function syncActiveVouchersLocalCacheForCafe(
+  cafeId: string,
+  vouchers: ActiveVoucher[]
+): void {
+  if (!cafeId) return;
+  const redeemedCodes = new Set(
+    vouchers
+      .filter((v) => v.status === 'تم الاستخدام' || v.lifecycleStatus === 'redeemed' || v.lifecycleStatus === 'expired')
+      .map((v) => String(v.code || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+  const existing = readRawVouchersCache(cafeId).filter(
+    (v) => !redeemedCodes.has(String(v.code || '').trim().toUpperCase())
+  );
+  const byKey = new Map<string, ActiveVoucher>();
+  [...vouchers, ...existing].forEach((v) => {
+    if (v.status === 'تم الاستخدام' || v.lifecycleStatus === 'redeemed' || v.lifecycleStatus === 'expired') {
+      return;
+    }
+    const normCode = String(v.code || '').trim().toUpperCase();
+    const key = normCode ? `code:${normCode}` : `id:${String(v.id || '').trim().toLowerCase()}`;
+    const prev = byKey.get(key);
+    if (!prev || (isValidUuid(v.id) && !isValidUuid(prev.id))) {
+      byKey.set(key, v);
+    }
+  });
+  writeRawVouchersCache(cafeId, Array.from(byKey.values()));
+}
+
 export async function insertVoucherDb(payload: {
   cafe_id: string;
   customer_id: string;
@@ -4211,9 +4361,13 @@ export async function insertVoucherDb(payload: {
   reward_name: string;
   reward_image_url?: string | null;
   voucher_type: 'points' | 'stamp' | 'birthday';
-  status?: 'pending' | 'redeemed';
+  status?: 'active' | 'pending' | 'redeemed';
   issued_at?: string;
   redeemed_at?: string | null;
+  reward_id?: string | null;
+  points_cost?: number | null;
+  customer_phone?: string | null;
+  user_id?: string | null;
 }): Promise<{data: DbVoucherRow | null; error: {code?: string; message: string} | null}> {
   if (!isValidUuid(payload.cafe_id)) {
     return {
@@ -4234,25 +4388,42 @@ export async function insertVoucherDb(payload: {
     };
   }
 
-  const rowPayload = {
+  const normalizedCode = payload.voucher_code.trim().toUpperCase();
+  const baseStatus = payload.status || 'active';
+
+  const rowPayload: Record<string, unknown> = {
     cafe_id: payload.cafe_id.trim(),
     customer_id: payload.customer_id.trim(),
-    voucher_code: payload.voucher_code.trim().toUpperCase(),
+    voucher_code: normalizedCode,
     reward_name: payload.reward_name.trim(),
     reward_image_url: payload.reward_image_url || null,
     voucher_type: payload.voucher_type,
-    status: payload.status || 'pending',
+    status: baseStatus,
     issued_at: payload.issued_at || new Date().toISOString(),
     redeemed_at: payload.redeemed_at || null,
   };
 
-  const minimalPayload = {
-    cafe_id: rowPayload.cafe_id,
-    customer_id: rowPayload.customer_id,
-    voucher_code: rowPayload.voucher_code,
-    reward_name: rowPayload.reward_name,
-    voucher_type: rowPayload.voucher_type,
-    status: rowPayload.status,
+  // Include optional schema fields only if not already known absent
+  if (payload.reward_id && isValidUuid(payload.reward_id) && !missingVoucherColumns.has('reward_id')) {
+    rowPayload.reward_id = payload.reward_id.trim();
+  }
+  if (typeof payload.points_cost === 'number' && !missingVoucherColumns.has('points_cost')) {
+    rowPayload.points_cost = Math.max(0, Math.round(payload.points_cost));
+  }
+  if (payload.customer_phone && !missingVoucherColumns.has('customer_phone')) {
+    rowPayload.customer_phone = payload.customer_phone.trim();
+  }
+  if (payload.user_id && isValidUuid(payload.user_id) && !missingVoucherColumns.has('user_id')) {
+    rowPayload.user_id = payload.user_id.trim();
+  }
+
+  const minimalPayload: Record<string, unknown> = {
+    cafe_id: String(rowPayload.cafe_id),
+    customer_id: String(rowPayload.customer_id),
+    voucher_code: normalizedCode,
+    reward_name: String(rowPayload.reward_name),
+    voucher_type: String(rowPayload.voucher_type),
+    status: String(rowPayload.status),
   };
 
   const isRlsError = (err: {code?: string; message?: string} | null | undefined) =>
@@ -4261,6 +4432,19 @@ export async function insertVoucherDb(payload: {
         (err.code === '42501' ||
           /row-level security|permission denied/i.test(err.message || ''))
     );
+
+  const extractMissingColumn = (err: {code?: string; message?: string} | null | undefined): string | null => {
+    if (!err) return null;
+    if (err.code !== '42703' && err.code !== 'PGRST204') return null;
+    const msg = err.message || '';
+    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
+    if (matchPgrst?.[1]) return matchPgrst[1];
+    const matchPg = msg.match(/column "([^"]+)" of relation/i);
+    if (matchPg?.[1]) return matchPg[1];
+    const matchGeneric = msg.match(/column\s+([a-zA-Z0-9_]+)\s+does not exist/i);
+    if (matchGeneric?.[1]) return matchGeneric[1];
+    return null;
+  };
 
   const tryInsert = async (
     body: Record<string, unknown>,
@@ -4275,23 +4459,63 @@ export async function insertVoucherDb(payload: {
     }
     const r = await supabase.from('vouchers').insert(body);
     if (!r.error) {
+      // Try one quick read-back by voucher_code so we capture the real DB UUID when SELECT RLS permits
+      const readBack = await supabase
+        .from('vouchers')
+        .select('*')
+        .eq('voucher_code', normalizedCode)
+        .maybeSingle();
+      if (!readBack.error && readBack.data) {
+        return {data: readBack.data as DbVoucherRow, error: null};
+      }
       return {
         data: {
           id: `vch-${Date.now()}`,
-          ...rowPayload,
-        },
+          ...(body as Partial<DbVoucherRow>),
+          cafe_id: String(body.cafe_id || rowPayload.cafe_id),
+          customer_id: String(body.customer_id || rowPayload.customer_id),
+          voucher_code: normalizedCode,
+          reward_name: String(body.reward_name || rowPayload.reward_name),
+          status: String(body.status || rowPayload.status),
+        } as DbVoucherRow,
         error: null,
       };
     }
     return {data: null, error: r.error as {code?: string; message: string; details?: string; hint?: string} | null};
   };
 
-  const res = await tryInsert(rowPayload, true);
-  if (res.data) {
-    return {data: res.data, error: null};
-  }
+  // Strip any missing optional columns (42703 / PGRST204) and fall back from 'active' -> 'pending' on CHECK violation (23514)
+  const workingPayload: Record<string, unknown> = {...rowPayload};
+  let lastError: {code?: string; message: string; details?: string; hint?: string} | null = null;
+  let statusFallbackTried = false;
 
-  let lastError = res.error;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const res = await tryInsert(workingPayload, true);
+    if (res.data) {
+      return {data: res.data, error: null};
+    }
+    lastError = res.error;
+    const missingCol = extractMissingColumn(lastError);
+    if (missingCol && missingCol in workingPayload) {
+      missingVoucherColumns.add(missingCol);
+      delete workingPayload[missingCol];
+      if (missingCol in minimalPayload) {
+        delete minimalPayload[missingCol];
+      }
+      continue;
+    }
+    if (
+      lastError?.code === '23514' &&
+      workingPayload.status === 'active' &&
+      !statusFallbackTried
+    ) {
+      statusFallbackTried = true;
+      workingPayload.status = 'pending';
+      minimalPayload.status = 'pending';
+      continue;
+    }
+    break;
+  }
 
   if (isRlsError(lastError)) {
     // Attempt 1: Refresh session JWT in case an expired token downgraded the request to anon
@@ -4302,7 +4526,7 @@ export async function insertVoucherDb(payload: {
         const refreshed = await supabase.auth.refreshSession();
         if (!refreshed.error && refreshed.data?.session?.user) {
           authUser = refreshed.data.session.user;
-          const retryRefreshed = await tryInsert(rowPayload, true);
+          const retryRefreshed = await tryInsert(workingPayload, true);
           if (retryRefreshed.data) {
             return {data: retryRefreshed.data, error: null};
           }
@@ -4323,12 +4547,16 @@ export async function insertVoucherDb(payload: {
         const custCheck = await supabase
           .from('customers')
           .select('user_id')
-          .eq('id', rowPayload.customer_id)
-          .eq('cafe_id', rowPayload.cafe_id)
+          .eq('id', String(workingPayload.customer_id))
+          .eq('cafe_id', String(workingPayload.cafe_id))
           .maybeSingle();
         if (!custCheck.error && custCheck.data && !custCheck.data.user_id) {
-          await linkCustomerUserIdDb(rowPayload.customer_id, rowPayload.cafe_id, authUser.id);
-          const retryLinked = await tryInsert(rowPayload, true);
+          await linkCustomerUserIdDb(
+            String(workingPayload.customer_id),
+            String(workingPayload.cafe_id),
+            authUser.id
+          );
+          const retryLinked = await tryInsert(workingPayload, true);
           if (retryLinked.data) {
             return {data: retryLinked.data, error: null};
           }
@@ -4341,7 +4569,7 @@ export async function insertVoucherDb(payload: {
 
     // Attempt 3: Insert without returning projection in case SELECT RLS is stricter than INSERT RLS
     if (isRlsError(lastError)) {
-      const insertOnly = await tryInsert(rowPayload, false);
+      const insertOnly = await tryInsert(workingPayload, false);
       if (insertOnly.data) {
         return {data: insertOnly.data, error: null};
       }
@@ -4407,11 +4635,19 @@ export async function redeemVoucherDb(
   error: {code?: string; message: string} | null;
 }> {
   const normalized = voucherCode.trim().toUpperCase();
-  const lookup = await supabase
+  let lookup = await supabase
     .from('vouchers')
     .select('*')
     .eq('voucher_code', normalized)
     .maybeSingle();
+
+  if (lookup.error && (lookup.error.code === '42703' || lookup.error.code === 'PGRST204')) {
+    lookup = await supabase
+      .from('vouchers')
+      .select('*')
+      .eq('code', normalized)
+      .maybeSingle();
+  }
 
   if (lookup.error) {
     return {data: null, reason: 'error', error: lookup.error};
@@ -4422,7 +4658,21 @@ export async function redeemVoucherDb(
   }
 
   const existing = lookup.data as DbVoucherRow;
-  if (existing.status === 'redeemed' || existing.status === 'تم الاستخدام') {
+  const existingStatus = String(existing.status || '').trim().toLowerCase();
+  const redeemedAtRaw = typeof existing.redeemed_at === 'string' ? existing.redeemed_at.trim() : '';
+  const hasRedeemedAt = Boolean(
+    redeemedAtRaw &&
+      redeemedAtRaw.toLowerCase() !== 'null' &&
+      redeemedAtRaw.toLowerCase() !== 'undefined'
+  );
+  if (
+    existingStatus === 'redeemed' ||
+    existingStatus === 'used' ||
+    existingStatus === 'completed' ||
+    existingStatus === 'تم الاستخدام' ||
+    existingStatus === 'مستخدم' ||
+    hasRedeemedAt
+  ) {
     return {data: existing, reason: 'already_redeemed', error: null};
   }
 
@@ -4443,6 +4693,7 @@ export async function redeemVoucherDb(
     return {data: existing, reason: 'already_redeemed', error: null};
   }
 
+  removeActiveVoucherLocalCache(normalized, existing.cafe_id || existing.business_id || undefined);
   return {data: updated.data as DbVoucherRow, reason: 'ok', error: null};
 }
 

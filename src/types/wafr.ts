@@ -192,6 +192,7 @@ export interface ActiveVoucher {
   createdAt: string;
   expiresAt: string;
   status: 'جاهز للاستخدام' | 'تم الاستخدام';
+  lifecycleStatus?: 'active' | 'redeemed' | 'expired';
   usedAt?: string;
 }
 
