@@ -25,6 +25,7 @@ export function RewardsQrPage() {
     setSelectedCustomerCafeId,
     getCustomerRecordForCafe,
     getCustomerVouchersForCafe,
+    refreshVouchersForCafe,
     merchants,
     rewards,
     rewardsRefreshing,
@@ -53,7 +54,13 @@ export function RewardsQrPage() {
     if (!selectedCafeId) return;
     setCategory('الكل');
     void refreshRewards(selectedCafeId, {forceRemote: true});
-  }, [refreshRewards, selectedCafeId]);
+    void refreshVouchersForCafe(selectedCafeId);
+  }, [refreshRewards, refreshVouchersForCafe, selectedCafeId]);
+
+  useEffect(() => {
+    if (!selectedCafeId || view !== 'vouchers') return;
+    void refreshVouchersForCafe(selectedCafeId);
+  }, [refreshVouchersForCafe, selectedCafeId, view]);
 
   useEffect(() => {
     if (view !== 'myqr' && !activePass) return;
@@ -146,6 +153,7 @@ export function RewardsQrPage() {
     cafeCustomer?.memberCode ||
     `WFR-${(selectedCafe.shortCode || 'USR').slice(0, 3)}-${(customerAuthProfile.phone || customerAuthProfile.id).slice(-4).toUpperCase()}`;
   const cafeVouchers = getCustomerVouchersForCafe(selectedCafe.id);
+  const readyVouchersCount = cafeVouchers.filter((v) => v.status === 'جاهز للاستخدام').length;
   const resolvedRewardsResult =
     cafeRewardsResult ?? getUnifiedCafeRewards(rewards, selectedCafe, VOUCHER_TARGET_POINTS);
   const {mergedRewards: cafeRewards} = resolvedRewardsResult;
@@ -219,7 +227,7 @@ export function RewardsQrPage() {
           <p className="text-sm text-slate-500 mt-1 tabular-nums">
             رصيدك في هذا النشاط فقط:{' '}
             <strong className="text-[#071022]">{cafePoints.toLocaleString('en-US')}</strong> نقطة ·{' '}
-            {cafeVouchers.filter((v) => v.status === 'جاهز للاستخدام').length} قسائم جاهزة
+            {readyVouchersCount} قسائم جاهزة
           </p>
         </div>
 

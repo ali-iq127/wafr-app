@@ -66,6 +66,7 @@ import {
   fetchUserBranchBindingDb,
   fetchUserProfileDb,
   fetchUserSessionTokenDb,
+  fetchVouchersForCustomerDb,
   findCustomerForCafeByUserDb,
   formatBirthDateIso,
   generateSessionToken,
@@ -249,6 +250,10 @@ interface WafrContextValue {
   getCustomerRecordForCafe: (cafeId: string) => CustomerProfile | null;
   ensureCustomerRecordForCafe: (cafeId: string) => Promise<CustomerProfile | null>;
   getCustomerVouchersForCafe: (cafeId: string) => ActiveVoucher[];
+  refreshVouchersForCafe: (
+    cafeId: string,
+    options?: {knownCustomerIds?: string[]; optimisticVoucher?: ActiveVoucher | null}
+  ) => Promise<{vouchers: ActiveVoucher[]; ok: boolean; error?: string}>;
   getCustomerTransactionsForCafe: (cafeId: string) => LoyaltyTransaction[];
   getCustomerAllIds: () => Set<string>;
   customers: CustomerProfile[];
@@ -590,6 +595,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   useEffect(() => {
     merchantsRef.current = state.merchants;
   }, [state.merchants]);
+  const customersRef = useRef<CustomerProfile[]>(DEFAULT_STATE.customers);
+  useEffect(() => {
+    customersRef.current = state.customers;
+  }, [state.customers]);
+  const recentIssuedVouchersRef = useRef<Map<string, {voucher: ActiveVoucher; issuedAt: number}>>(
+    new Map()
+  );
   const [supabaseConnection, setSupabaseConnection] = useState<SupabaseConnectionState>({
     status: 'checking',
     message: 'جارٍ التحقق من الاتصال...',
@@ -701,6 +713,61 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               const normalized = normalizeRewardItem(rawReward, rawReward.merchantId, merchantsById);
               if (normalized) rewardsById.set(normalized.id, normalized);
             });
+            // 3) Merge vouchers safely: never wipe existing vouchers if remote vouchers read failed,
+            // and keep recently issued local vouchers until server reflects them.
+            let nextVouchers = prev.vouchers;
+            if (hydrated.vouchersLoaded !== false) {
+              const nowMs = Date.now();
+              const byKey = new Map<string, ActiveVoucher>();
+              const upsertVoucher = (v: ActiveVoucher) => {
+                const normCode = String(v.code || '').trim().toUpperCase();
+                const key = normCode ? `code:${normCode}` : `id:${String(v.id || '').trim().toLowerCase()}`;
+                const existing = byKey.get(key);
+                if (!existing) {
+                  byKey.set(key, v);
+                  return;
+                }
+                const preferIncoming =
+                  (isValidUuid(v.id) && !isValidUuid(existing.id)) ||
+                  (v.status === 'تم الاستخدام' && existing.status !== 'تم الاستخدام');
+                byKey.set(
+                  key,
+                  preferIncoming
+                    ? {
+                        ...existing,
+                        ...v,
+                        pointsUsed: v.pointsUsed || existing.pointsUsed,
+                        rewardId: existing.rewardId || v.rewardId,
+                        customerPhone: v.customerPhone || existing.customerPhone,
+                        customerEmail: v.customerEmail || existing.customerEmail,
+                        userId: v.userId || existing.userId,
+                      }
+                    : {
+                        ...v,
+                        ...existing,
+                        customerPhone: existing.customerPhone || v.customerPhone,
+                        customerEmail: existing.customerEmail || v.customerEmail,
+                        userId: existing.userId || v.userId,
+                      }
+                );
+              };
+              hydrated.vouchers.forEach(upsertVoucher);
+              for (const [key, entry] of recentIssuedVouchersRef.current.entries()) {
+                if (nowMs - entry.issuedAt > 120000) {
+                  recentIssuedVouchersRef.current.delete(key);
+                  continue;
+                }
+                if (!byKey.has(key)) {
+                  upsertVoucher(entry.voucher);
+                } else if (isValidUuid(byKey.get(key)?.id)) {
+                  recentIssuedVouchersRef.current.delete(key);
+                }
+              }
+              nextVouchers = Array.from(byKey.values()).sort((a, b) =>
+                String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+              );
+            }
+
             return {
               ...prev,
               merchants: nextMerchants,
@@ -708,7 +775,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               activeCustomerId:
                 hydrated.customers.length > 0 ? hydrated.customers[0].id : prev.activeCustomerId,
               claimCodes: hydrated.claimCodes,
-              vouchers: hydrated.vouchers,
+              vouchers: nextVouchers,
               transactions: hydrated.transactions,
               rewards: Array.from(rewardsById.values()),
             };
@@ -1498,17 +1565,21 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
   const getCustomerRecordForCafe = useCallback(
     (cafeId: string): CustomerProfile | null => {
-      if (!cafeId) return null;
+      const normalizedCafeId = String(cafeId || '').trim().toLowerCase();
+      if (!normalizedCafeId) return null;
+      const matchesCafe = (c: CustomerProfile) =>
+        String(c.cafeId || '').trim().toLowerCase() === normalizedCafeId;
+
       if (customerAuthProfile) {
         // 1) Primary strict match by (user_id, cafe_id)
         const byUserId = state.customers.find(
-          (c) => c.cafeId === cafeId && c.userId === customerAuthProfile.id
+          (c) => matchesCafe(c) && c.userId === customerAuthProfile.id
         );
         if (byUserId) return byUserId;
 
         // 2) Legacy fallback match for unlinked rows with matching Iraqi phone or email
         const byLegacy = state.customers.find((c) => {
-          if (c.cafeId !== cafeId) return false;
+          if (!matchesCafe(c)) return false;
           if (c.userId && c.userId !== customerAuthProfile.id) return false;
           if (customerAuthProfile.phone && phonesMatchIraq(c.phone, customerAuthProfile.phone)) {
             return true;
@@ -1529,7 +1600,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       const active =
         state.customers.find((c) => c.id === state.activeCustomerId) ?? state.customers[0];
       if (!active) return null;
-      if (active.cafeId && active.cafeId !== cafeId) return null;
+      if (active.cafeId && !matchesCafe(active)) return null;
       return active;
     },
     [customerAuthProfile, state.activeCustomerId, state.customers]
@@ -1565,17 +1636,272 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
   const getCustomerVouchersForCafe = useCallback(
     (cafeId: string): ActiveVoucher[] => {
-      if (!cafeId) return [];
+      const normalizedCafeId = String(cafeId || '').trim().toLowerCase();
+      if (!normalizedCafeId) return [];
+
       const record = getCustomerRecordForCafe(cafeId);
-      if (customerAuthProfile) {
-        if (!record) return [];
-        return state.vouchers.filter(
-          (v) => v.merchantId === cafeId && (!v.customerId || v.customerId === record.id)
-        );
+      const allIds = getCustomerAllIds();
+      const normalizedIds = new Set(
+        Array.from(allIds)
+          .map((id) => String(id || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+      if (record?.id) {
+        normalizedIds.add(String(record.id).trim().toLowerCase());
       }
-      return state.vouchers.filter((v) => v.merchantId === cafeId);
+      // Also include any customer rows in this cafe matching the current auth profile's phone/email/userId
+      const authUserId = customerAuthProfile?.id?.trim().toLowerCase() || '';
+      const authPhone = customerAuthProfile?.phone || '';
+      const authEmail =
+        customerAuthProfile && !customerAuthProfile.isPhoneAliasEmail && customerAuthProfile.email
+          ? customerAuthProfile.email.trim().toLowerCase()
+          : '';
+      if (customerAuthProfile) {
+        state.customers.forEach((c) => {
+          const cCafe = String(c.cafeId || '').trim().toLowerCase();
+          if (cCafe && cCafe !== normalizedCafeId) return;
+          if (c.userId && c.userId.trim().toLowerCase() === authUserId) {
+            normalizedIds.add(String(c.id).trim().toLowerCase());
+            return;
+          }
+          if (c.userId && c.userId.trim().toLowerCase() !== authUserId) return;
+          if (authPhone && phonesMatchIraq(c.phone, authPhone)) {
+            normalizedIds.add(String(c.id).trim().toLowerCase());
+          } else if (authEmail && c.email && c.email.trim().toLowerCase() === authEmail) {
+            normalizedIds.add(String(c.id).trim().toLowerCase());
+          }
+        });
+      }
+
+      const byKey = new Map<string, ActiveVoucher>();
+      const pushVoucher = (v: ActiveVoucher) => {
+        const normCode = String(v.code || '').trim().toUpperCase();
+        const key = normCode ? `code:${normCode}` : `id:${String(v.id || '').trim().toLowerCase()}`;
+        const existing = byKey.get(key);
+        if (!existing) {
+          byKey.set(key, v);
+        } else {
+          const preferNew =
+            (isValidUuid(v.id) && !isValidUuid(existing.id)) ||
+            (v.status === 'تم الاستخدام' && existing.status !== 'تم الاستخدام');
+          byKey.set(key, preferNew ? {...existing, ...v} : existing);
+        }
+      };
+
+      const cafeVouchers = state.vouchers.filter(
+        (v) => String(v.merchantId || '').trim().toLowerCase() === normalizedCafeId
+      );
+
+      cafeVouchers.forEach((v) => {
+        if (!customerAuthProfile) {
+          pushVoucher(v);
+          return;
+        }
+        const vCustId = String(v.customerId || '').trim().toLowerCase();
+        const vUserId = String(v.userId || '').trim().toLowerCase();
+        const vPhone = v.customerPhone || '';
+        const vEmail = String(v.customerEmail || '').trim().toLowerCase();
+
+        const matchId = Boolean(vCustId && normalizedIds.has(vCustId));
+        const matchUser = Boolean(vUserId && authUserId && vUserId === authUserId);
+        const matchPhone = Boolean(vPhone && authPhone && phonesMatchIraq(vPhone, authPhone));
+        const matchEmail = Boolean(vEmail && authEmail && vEmail === authEmail);
+        const isUnattributed = !vCustId && !vUserId && !vPhone && !vEmail;
+
+        if (matchId || matchUser || matchPhone || matchEmail || isUnattributed) {
+          pushVoucher(v);
+        }
+      });
+
+      // Also include any freshly issued voucher cached in recentIssuedVouchersRef for this cafe & customer
+      for (const [, entry] of recentIssuedVouchersRef.current.entries()) {
+        const v = entry.voucher;
+        if (String(v.merchantId || '').trim().toLowerCase() !== normalizedCafeId) continue;
+        if (customerAuthProfile) {
+          const vCustId = String(v.customerId || '').trim().toLowerCase();
+          const vUserId = String(v.userId || '').trim().toLowerCase();
+          const matchUser = Boolean(vUserId && authUserId && vUserId === authUserId);
+          const matchId = Boolean(vCustId && normalizedIds.has(vCustId));
+          const matchPhone = Boolean(v.customerPhone && authPhone && phonesMatchIraq(v.customerPhone, authPhone));
+          if (!matchUser && !matchId && !matchPhone && (vCustId || vUserId)) continue;
+        }
+        pushVoucher(v);
+      }
+
+      return Array.from(byKey.values()).sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
     },
-    [customerAuthProfile, getCustomerRecordForCafe, state.vouchers]
+    [customerAuthProfile, getCustomerAllIds, getCustomerRecordForCafe, state.customers, state.vouchers]
+  );
+
+  const refreshVouchersForCafe = useCallback(
+    async (
+      cafeId: string,
+      options?: {knownCustomerIds?: string[]; optimisticVoucher?: ActiveVoucher | null}
+    ): Promise<{vouchers: ActiveVoucher[]; ok: boolean; error?: string}> => {
+      const cleanedCafeId = String(cafeId || '').trim();
+      const normalizedCafeId = cleanedCafeId.toLowerCase();
+      if (!cleanedCafeId) {
+        return {vouchers: [], ok: false, error: 'EMPTY_CAFE_ID'};
+      }
+
+      const activeAuth = customerAuthProfileRef.current;
+      const customerIdSet = new Set<string>();
+      (options?.knownCustomerIds || []).forEach((id) => {
+        const trimmed = String(id || '').trim();
+        if (trimmed) customerIdSet.add(trimmed);
+      });
+      if (options?.optimisticVoucher?.customerId) {
+        customerIdSet.add(String(options.optimisticVoucher.customerId).trim());
+      }
+      customersRef.current.forEach((c) => {
+        const cCafe = String(c.cafeId || '').trim().toLowerCase();
+        if (cCafe && cCafe !== normalizedCafeId) return;
+        if (!activeAuth) return;
+        if (c.userId && c.userId === activeAuth.id) {
+          customerIdSet.add(c.id);
+          return;
+        }
+        if (c.userId && c.userId !== activeAuth.id) return;
+        if (activeAuth.phone && phonesMatchIraq(c.phone, activeAuth.phone)) {
+          customerIdSet.add(c.id);
+        } else if (
+          !activeAuth.isPhoneAliasEmail &&
+          activeAuth.email &&
+          c.email &&
+          c.email.trim().toLowerCase() === activeAuth.email.trim().toLowerCase()
+        ) {
+          customerIdSet.add(c.id);
+        }
+      });
+
+      const merchantsById = new Map(merchantsRef.current.map((m) => [m.id, m]));
+      const res = await fetchVouchersForCustomerDb({
+        cafeId: cleanedCafeId,
+        customerIds: Array.from(customerIdSet),
+        userId: activeAuth?.id || null,
+        phone: activeAuth?.phone || null,
+        email: activeAuth && !activeAuth.isPhoneAliasEmail ? activeAuth.email : null,
+        merchantsById,
+      });
+
+      if (!res.ok || !res.data) {
+        // Keep existing local state (including optimisticVoucher) intact
+        return {
+          vouchers: options?.optimisticVoucher ? [options.optimisticVoucher] : [],
+          ok: false,
+          error: res.error,
+        };
+      }
+
+      const remoteVouchers = res.data;
+      const mergedByKey = new Map<string, ActiveVoucher>();
+      const pushMerged = (v: ActiveVoucher) => {
+        const normCode = String(v.code || '').trim().toUpperCase();
+        const key = normCode ? `code:${normCode}` : `id:${String(v.id || '').trim().toLowerCase()}`;
+        const existing = mergedByKey.get(key);
+        if (!existing) {
+          mergedByKey.set(key, v);
+          return;
+        }
+        const preferNew =
+          (isValidUuid(v.id) && !isValidUuid(existing.id)) ||
+          (v.status === 'تم الاستخدام' && existing.status !== 'تم الاستخدام');
+        mergedByKey.set(
+          key,
+          preferNew
+            ? {
+                ...existing,
+                ...v,
+                pointsUsed: v.pointsUsed || existing.pointsUsed,
+                rewardId: existing.rewardId || v.rewardId,
+                customerPhone: v.customerPhone || existing.customerPhone,
+                customerEmail: v.customerEmail || existing.customerEmail,
+                userId: v.userId || existing.userId,
+              }
+            : {
+                ...v,
+                ...existing,
+                customerPhone: existing.customerPhone || v.customerPhone,
+                customerEmail: existing.customerEmail || v.customerEmail,
+                userId: existing.userId || v.userId,
+              }
+        );
+      };
+
+      remoteVouchers.forEach((v) => {
+        pushMerged(v);
+        const normCode = String(v.code || '').trim().toUpperCase();
+        if (normCode && isValidUuid(v.id)) {
+          recentIssuedVouchersRef.current.delete(`code:${normCode}`);
+        }
+      });
+
+      if (options?.optimisticVoucher) {
+        const opt = options.optimisticVoucher;
+        const optKey = opt.code
+          ? `code:${opt.code.trim().toUpperCase()}`
+          : `id:${opt.id.trim().toLowerCase()}`;
+        if (!mergedByKey.has(optKey)) {
+          console.warn('[WAFR Vouchers] Newly issued voucher not yet visible from SELECT (check Supabase RLS policy on public.vouchers):', {
+            cafeId: cleanedCafeId,
+            code: opt.code,
+            customerId: opt.customerId,
+          });
+          recentIssuedVouchersRef.current.set(optKey, {voucher: opt, issuedAt: Date.now()});
+        }
+        pushMerged(opt);
+      }
+
+      const nowMs = Date.now();
+      for (const [key, entry] of recentIssuedVouchersRef.current.entries()) {
+        if (nowMs - entry.issuedAt > 120000) {
+          recentIssuedVouchersRef.current.delete(key);
+          continue;
+        }
+        if (String(entry.voucher.merchantId || '').trim().toLowerCase() === normalizedCafeId) {
+          if (!mergedByKey.has(key)) {
+            pushMerged(entry.voucher);
+          }
+        }
+      }
+
+      const finalCafeVouchers = Array.from(mergedByKey.values()).sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+
+      setState((prev) => {
+        const otherVouchers = prev.vouchers.filter((v) => {
+          const vCafe = String(v.merchantId || '').trim().toLowerCase();
+          if (vCafe !== normalizedCafeId) return true;
+          if (!activeAuth) return false;
+          // Preserve vouchers belonging to other customers in the same cafe when RLS isn't restricting
+          const vCust = String(v.customerId || '').trim().toLowerCase();
+          const normCustSet = new Set(Array.from(customerIdSet).map((id) => id.toLowerCase()));
+          if (vCust && !normCustSet.has(vCust)) return true;
+          return false;
+        });
+
+        const nextByKey = new Map<string, ActiveVoucher>();
+        [...finalCafeVouchers, ...otherVouchers].forEach((v) => {
+          const normCode = String(v.code || '').trim().toUpperCase();
+          const key = normCode ? `code:${normCode}` : `id:${String(v.id || '').trim().toLowerCase()}`;
+          if (!nextByKey.has(key)) {
+            nextByKey.set(key, v);
+          }
+        });
+        return {
+          ...prev,
+          vouchers: Array.from(nextByKey.values()).sort((a, b) =>
+            String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+          ),
+        };
+      });
+
+      return {vouchers: finalCafeVouchers, ok: true};
+    },
+    []
   );
 
   const getCustomerTransactionsForCafe = useCallback(
@@ -2722,6 +3048,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         rewardId: card.id,
         merchantId: resolvedCafeId,
         customerId: resolvedCustomerId,
+        customerPhone: cafeCustomer.phone || customerAuthProfile?.phone || undefined,
+        customerEmail:
+          cafeCustomer.email ||
+          (customerAuthProfile && !customerAuthProfile.isPhoneAliasEmail
+            ? customerAuthProfile.email
+            : undefined),
+        userId: cafeCustomer.userId || customerAuthProfile?.id || undefined,
         title: resolvedTitle,
         merchantName: card.merchantName,
         imageUrl: resolvedImage,
@@ -2732,6 +3065,14 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         expiresAt: expiryDate,
         status: 'جاهز للاستخدام',
       };
+
+      const stampVoucherKey = code
+        ? `code:${code.trim().toUpperCase()}`
+        : `id:${voucherId.trim().toLowerCase()}`;
+      recentIssuedVouchersRef.current.set(stampVoucherKey, {
+        voucher: newVoucher,
+        issuedAt: Date.now(),
+      });
 
       const newTx: LoyaltyTransaction = {
         id: `tx-${Date.now()}`,
@@ -2755,9 +3096,19 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         stampCards: prev.stampCards.map((s) =>
           s.id === cardId ? {...s, currentStamps: 0, lastVisit: date} : s
         ),
-        vouchers: [newVoucher, ...prev.vouchers],
+        vouchers: [
+          newVoucher,
+          ...prev.vouchers.filter((v) => v.code.trim().toUpperCase() !== code.trim().toUpperCase()),
+        ],
         transactions: [newTx, ...prev.transactions],
       }));
+
+      if (supabaseConnection.status === 'connected' && isValidUuid(resolvedCafeId)) {
+        await refreshVouchersForCafe(resolvedCafeId, {
+          knownCustomerIds: [resolvedCustomerId],
+          optimisticVoucher: newVoucher,
+        });
+      }
 
       notify('بالعافية! تم إصدار قسيمتك المجانية', `رمز القسيمة: ${code}`, 'success');
       return newVoucher;
@@ -2768,6 +3119,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       ensureCustomerRecordForCafe,
       getCustomerRecordForCafe,
       notify,
+      refreshVouchersForCafe,
       state.merchants,
       state.stampCards,
       supabaseConnection.status,
@@ -2982,6 +3334,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         rewardId: reward.id,
         merchantId: resolvedCafeId,
         customerId: resolvedCustomerId,
+        customerPhone: cafeCustomer.phone || customerAuthProfile?.phone || undefined,
+        customerEmail:
+          cafeCustomer.email ||
+          (customerAuthProfile && !customerAuthProfile.isPhoneAliasEmail
+            ? customerAuthProfile.email
+            : undefined),
+        userId: cafeCustomer.userId || customerAuthProfile?.id || undefined,
         title: reward.title,
         merchantName: resolvedMerchantName,
         imageUrl: resolvedImage,
@@ -2992,6 +3351,14 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         expiresAt,
         status: 'جاهز للاستخدام',
       };
+
+      const rewardVoucherKey = code
+        ? `code:${code.trim().toUpperCase()}`
+        : `id:${voucherId.trim().toLowerCase()}`;
+      recentIssuedVouchersRef.current.set(rewardVoucherKey, {
+        voucher: newVoucher,
+        issuedAt: Date.now(),
+      });
 
       const newTx: LoyaltyTransaction = {
         id: `tx-${Date.now()}`,
@@ -3034,9 +3401,19 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         rewards: prev.rewards.map((r) =>
           r.id === reward.id ? {...r, stockLeft: Math.max(0, (Number(r.stockLeft) || 0) - 1)} : r
         ),
-        vouchers: [newVoucher, ...prev.vouchers],
+        vouchers: [
+          newVoucher,
+          ...prev.vouchers.filter((v) => v.code.trim().toUpperCase() !== code.trim().toUpperCase()),
+        ],
         transactions: [newTx, ...prev.transactions],
       }));
+
+      if (supabaseConnection.status === 'connected' && isValidUuid(resolvedCafeId)) {
+        await refreshVouchersForCafe(resolvedCafeId, {
+          knownCustomerIds: [resolvedCustomerId],
+          optimisticVoucher: newVoucher,
+        });
+      }
 
       notify('بالعافية! تم استبدال المكافأة بنجاح', `أظهر رمز القسيمة ${code} للكاشير`, 'success');
       return newVoucher;
@@ -3046,6 +3423,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       ensureCustomerRecordForCafe,
       getCustomerRecordForCafe,
       notify,
+      refreshVouchersForCafe,
       state.merchants,
       state.rewards,
       state.stampCards,
@@ -3189,6 +3567,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         rewardId: `goal-${resolvedCafeId}`,
         merchantId: resolvedCafeId,
         customerId: resolvedCustomerId,
+        customerPhone: cafeCustomer.phone || customerAuthProfile?.phone || undefined,
+        customerEmail:
+          cafeCustomer.email ||
+          (customerAuthProfile && !customerAuthProfile.isPhoneAliasEmail
+            ? customerAuthProfile.email
+            : undefined),
+        userId: cafeCustomer.userId || customerAuthProfile?.id || undefined,
         title: merchant.rewardTitle,
         merchantName: merchant.name,
         imageUrl: merchant.rewardImageUrl,
@@ -3199,6 +3584,14 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         expiresAt,
         status: 'جاهز للاستخدام',
       };
+
+      const goalVoucherKey = code
+        ? `code:${code.trim().toUpperCase()}`
+        : `id:${voucherId.trim().toLowerCase()}`;
+      recentIssuedVouchersRef.current.set(goalVoucherKey, {
+        voucher: newVoucher,
+        issuedAt: Date.now(),
+      });
 
       const newTx: LoyaltyTransaction = {
         id: `tx-${Date.now()}`,
@@ -3227,9 +3620,19 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               }
             : c
         ),
-        vouchers: [newVoucher, ...prev.vouchers],
+        vouchers: [
+          newVoucher,
+          ...prev.vouchers.filter((v) => v.code.trim().toUpperCase() !== code.trim().toUpperCase()),
+        ],
         transactions: [newTx, ...prev.transactions],
       }));
+
+      if (supabaseConnection.status === 'connected' && isValidUuid(resolvedCafeId)) {
+        await refreshVouchersForCafe(resolvedCafeId, {
+          knownCustomerIds: [resolvedCustomerId],
+          optimisticVoucher: newVoucher,
+        });
+      }
 
       notify(
         `بالعافية! تم إصدار قسيمة: ${merchant.rewardTitle}`,
@@ -3238,7 +3641,14 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       );
       return newVoucher;
     },
-    [getCustomerRecordForCafe, notify, state.merchants, supabaseConnection.status]
+    [
+      customerAuthProfile,
+      getCustomerRecordForCafe,
+      notify,
+      refreshVouchersForCafe,
+      state.merchants,
+      supabaseConnection.status,
+    ]
   );
 
   const verifyVoucherCode = useCallback(
@@ -5389,6 +5799,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         rewardId: `bday-${resolvedCafeId}-${year}`,
         merchantId: resolvedCafeId,
         customerId: resolvedCustomerId,
+        customerPhone: targetCustomer.phone || customerAuthProfile?.phone || undefined,
+        customerEmail:
+          targetCustomer.email ||
+          (customerAuthProfile && !customerAuthProfile.isPhoneAliasEmail
+            ? customerAuthProfile.email
+            : undefined),
+        userId: targetCustomer.userId || customerAuthProfile?.id || undefined,
         title: voucherTitle,
         merchantName: merchant.name,
         imageUrl,
@@ -5399,6 +5816,14 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         expiresAt,
         status: 'جاهز للاستخدام',
       };
+
+      const bdayVoucherKey = code
+        ? `code:${code.trim().toUpperCase()}`
+        : `id:${voucherId.trim().toLowerCase()}`;
+      recentIssuedVouchersRef.current.set(bdayVoucherKey, {
+        voucher: newVoucher,
+        issuedAt: Date.now(),
+      });
 
       const newTx: LoyaltyTransaction = {
         id: `tx-${Date.now()}`,
@@ -5429,9 +5854,19 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               }
             : c
         ),
-        vouchers: [newVoucher, ...prev.vouchers],
+        vouchers: [
+          newVoucher,
+          ...prev.vouchers.filter((v) => v.code.trim().toUpperCase() !== code.trim().toUpperCase()),
+        ],
         transactions: [newTx, ...prev.transactions],
       }));
+
+      if (supabaseConnection.status === 'connected' && isValidUuid(resolvedCafeId)) {
+        await refreshVouchersForCafe(resolvedCafeId, {
+          knownCustomerIds: [resolvedCustomerId],
+          optimisticVoucher: newVoucher,
+        });
+      }
 
       notify(
         `كل عام وأنت بخير! تم إصدار هدية عيد ميلادك 🎉`,
@@ -5444,7 +5879,15 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         message: `تم إصدار قسيمة عيد ميلادك بنجاح: ${giftDisplay}`,
       };
     },
-    [activeCustomer, notify, state.customers, state.merchants, supabaseConnection.status]
+    [
+      activeCustomer,
+      customerAuthProfile,
+      notify,
+      refreshVouchersForCafe,
+      state.customers,
+      state.merchants,
+      supabaseConnection.status,
+    ]
   );
 
   const sendBirthdayGreetingSimulation = useCallback(
@@ -5520,6 +5963,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         getCustomerRecordForCafe,
         ensureCustomerRecordForCafe,
         getCustomerVouchersForCafe,
+        refreshVouchersForCafe,
         getCustomerTransactionsForCafe,
         getCustomerAllIds,
         customers: state.customers,

@@ -180,6 +180,9 @@ export interface ActiveVoucher {
   rewardId: string;
   merchantId?: string;
   customerId?: string;
+  customerPhone?: string;
+  customerEmail?: string;
+  userId?: string;
   title: string;
   merchantName: string;
   imageUrl?: string;

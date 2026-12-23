@@ -54,6 +54,7 @@ export function CustomerWalletPage() {
     getCustomerRecordForCafe,
     ensureCustomerRecordForCafe,
     getCustomerVouchersForCafe,
+    refreshVouchersForCafe,
     getCustomerTransactionsForCafe,
     merchants,
     stampCards,
@@ -113,8 +114,9 @@ export function CustomerWalletPage() {
     setClaimFeedback(null);
     if (selectedCafeId) {
       void refreshRewards(selectedCafeId, {forceRemote: true});
+      void refreshVouchersForCafe(selectedCafeId);
     }
-  }, [refreshRewards, selectedCafeId]);
+  }, [refreshRewards, refreshVouchersForCafe, selectedCafeId]);
 
   useEffect(() => {
     setBirthDayDraft(cafeCustomer?.birthDay || 1);

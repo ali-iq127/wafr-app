@@ -382,7 +382,13 @@ export interface DbClaimCodeRow {
 export interface DbVoucherRow {
   id: string;
   cafe_id?: string | null;
+  business_id?: string | null;
   customer_id?: string | null;
+  customer_phone?: string | null;
+  phone?: string | null;
+  customer_email?: string | null;
+  email?: string | null;
+  user_id?: string | null;
   voucher_code?: string | null;
   reward_name?: string | null;
   reward_image_url?: string | null;
@@ -588,8 +594,18 @@ export function mapDbVoucher(
   row: DbVoucherRow,
   merchantsById: Map<string, Merchant>
 ): ActiveVoucher {
-  const merchant = row.cafe_id ? merchantsById.get(String(row.cafe_id)) : undefined;
-  const code = String(row.voucher_code || row.code || '').toUpperCase();
+  const rawCafeId = String(row.cafe_id || row.business_id || '').trim();
+  const normalizedCafeId = rawCafeId.toLowerCase();
+  let merchant = rawCafeId ? merchantsById.get(rawCafeId) : undefined;
+  if (!merchant && normalizedCafeId) {
+    for (const [k, m] of merchantsById.entries()) {
+      if (k.trim().toLowerCase() === normalizedCafeId) {
+        merchant = m;
+        break;
+      }
+    }
+  }
+  const code = String(row.voucher_code || row.code || '').trim().toUpperCase();
   const title =
     row.reward_name?.trim() || row.title?.trim() || merchant?.rewardTitle || 'مكافأة مجانية';
   const imageUrl =
@@ -598,12 +614,25 @@ export function mapDbVoucher(
     merchant?.rewardImageUrl ||
     getPresetImageForRewardTitle(title);
   const issuedAt = row.issued_at || row.created_at || '';
-  const isRedeemed = row.status === 'redeemed' || row.status === 'تم الاستخدام';
+  const rawStatus = String(row.status || '').trim().toLowerCase();
+  const isRedeemed =
+    rawStatus === 'redeemed' ||
+    rawStatus === 'used' ||
+    rawStatus === 'completed' ||
+    rawStatus === 'تم الاستخدام' ||
+    rawStatus === 'مستخدم' ||
+    Boolean(row.redeemed_at);
+  const customerPhone = String(row.customer_phone || row.phone || '').trim() || undefined;
+  const customerEmail = String(row.customer_email || row.email || '').trim().toLowerCase() || undefined;
+  const userId = String(row.user_id || '').trim() || undefined;
   return {
     id: String(row.id),
     rewardId: String(row.id),
-    merchantId: row.cafe_id ? String(row.cafe_id) : undefined,
-    customerId: row.customer_id ? String(row.customer_id) : undefined,
+    merchantId: rawCafeId || undefined,
+    customerId: row.customer_id ? String(row.customer_id).trim() : undefined,
+    customerPhone,
+    customerEmail,
+    userId,
     title,
     merchantName: merchant?.name || 'نشاط تجاري شريك',
     imageUrl,
@@ -671,6 +700,7 @@ export interface HydratedSupabaseData {
   customers: CustomerProfile[];
   claimCodes: ClaimCode[];
   vouchers: ActiveVoucher[];
+  vouchersLoaded?: boolean;
   transactions: LoyaltyTransaction[];
   rewards: RewardItem[];
 }
@@ -1501,6 +1531,7 @@ export async function fetchAllFromSupabase(): Promise<HydratedSupabaseData> {
       customers: [],
       claimCodes: [],
       vouchers: [],
+      vouchersLoaded: false,
       transactions: [],
       rewards: [],
     };
@@ -1538,6 +1569,14 @@ export async function fetchAllFromSupabase(): Promise<HydratedSupabaseData> {
   const claimCodes = ((claimCodesRes.data || []) as DbClaimCodeRow[]).map((r) =>
     mapDbClaimCode(r, merchantsById, customersById)
   );
+  if (vouchersRes.error) {
+    console.warn('[WAFR DB] Failed reading vouchers table:', {
+      code: vouchersRes.error.code,
+      message: vouchersRes.error.message,
+      details: vouchersRes.error.details,
+      hint: vouchersRes.error.hint,
+    });
+  }
   const vouchers = ((vouchersRes.data || []) as DbVoucherRow[]).map((r) =>
     mapDbVoucher(r, merchantsById)
   );
@@ -1601,6 +1640,7 @@ export async function fetchAllFromSupabase(): Promise<HydratedSupabaseData> {
     customers,
     claimCodes,
     vouchers,
+    vouchersLoaded: !vouchersRes.error,
     transactions,
     rewards,
   };
@@ -3993,6 +4033,175 @@ export async function verifyAndConsumeClaimCodeDb(
     return {row, reason: 'used' as const, error: updated.error};
   }
   return {row: updated.data as DbClaimCodeRow, reason: 'ok' as const, error: null};
+}
+
+export async function fetchVouchersForCustomerDb(params: {
+  cafeId: string;
+  customerIds?: string[];
+  userId?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  merchantsById?: Map<string, Merchant>;
+}): Promise<{
+  data: ActiveVoucher[] | null;
+  ok: boolean;
+  error?: string;
+  code?: string;
+}> {
+  const cleanedCafeId = String(params.cafeId || '').trim();
+  if (!cleanedCafeId || !isValidUuid(cleanedCafeId)) {
+    return {data: null, ok: false, error: 'INVALID_CAFE_UUID'};
+  }
+
+  const normalizedCafeId = cleanedCafeId.toLowerCase();
+  const validCustomerIds = Array.from(
+    new Set(
+      (params.customerIds || [])
+        .map((id) => String(id || '').trim())
+        .filter((id) => isValidUuid(id))
+    )
+  );
+  const normalizedCustomerIdSet = new Set(validCustomerIds.map((id) => id.toLowerCase()));
+  const normalizedUserId = String(params.userId || '').trim().toLowerCase();
+  const rawPhone = String(params.phone || '').trim();
+  const normalizedEmail = String(params.email || '').trim().toLowerCase();
+  const hasCustomerContext = Boolean(
+    normalizedCustomerIdSet.size > 0 || normalizedUserId || rawPhone || normalizedEmail
+  );
+
+  // Build merchants map for fallback title/image/shortCode enrichment
+  const merchantsMap = params.merchantsById ?? new Map<string, Merchant>();
+
+  const dedupeAndMap = (rows: DbVoucherRow[]): ActiveVoucher[] => {
+    const byKey = new Map<string, ActiveVoucher>();
+    rows.forEach((row) => {
+      const mapped = mapDbVoucher(row, merchantsMap);
+      const vMerchantId = String(mapped.merchantId || '').trim().toLowerCase();
+      if (vMerchantId && vMerchantId !== normalizedCafeId) return;
+
+      if (hasCustomerContext) {
+        const vCustId = String(mapped.customerId || '').trim().toLowerCase();
+        const vUserId = String(mapped.userId || '').trim().toLowerCase();
+        const vPhone = mapped.customerPhone || '';
+        const vEmail = String(mapped.customerEmail || '').trim().toLowerCase();
+
+        const matchesId = Boolean(vCustId && normalizedCustomerIdSet.has(vCustId));
+        const matchesUser = Boolean(vUserId && normalizedUserId && vUserId === normalizedUserId);
+        const matchesPhone = Boolean(vPhone && rawPhone && phonesMatchIraq(vPhone, rawPhone));
+        const matchesEmail = Boolean(vEmail && normalizedEmail && vEmail === normalizedEmail);
+        const isUnattributed = !vCustId && !vUserId && !vPhone && !vEmail;
+
+        if (!matchesId && !matchesUser && !matchesPhone && !matchesEmail && !isUnattributed) {
+          return;
+        }
+      }
+
+      const dedupeKey = mapped.code
+        ? `code:${mapped.code.trim().toUpperCase()}`
+        : `id:${mapped.id.trim().toLowerCase()}`;
+      const existing = byKey.get(dedupeKey);
+      if (!existing) {
+        byKey.set(dedupeKey, mapped);
+      } else {
+        const preferNew =
+          (isValidUuid(mapped.id) && !isValidUuid(existing.id)) ||
+          (mapped.status === 'تم الاستخدام' && existing.status !== 'تم الاستخدام');
+        if (preferNew) {
+          byKey.set(dedupeKey, {
+            ...existing,
+            ...mapped,
+            pointsUsed: mapped.pointsUsed || existing.pointsUsed,
+            rewardId: existing.rewardId || mapped.rewardId,
+          });
+        }
+      }
+    });
+
+    return Array.from(byKey.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+  };
+
+  // Query 1: Refresh by cafe_id (RLS scopes to authorized rows; client-side filter enforces strict customer isolation)
+  let primaryRes = await supabase.from('vouchers').select('*').eq('cafe_id', cleanedCafeId);
+
+  // If cafe_id filter returns 42703 (missing column), fallback to business_id
+  if (primaryRes.error && primaryRes.error.code === '42703') {
+    primaryRes = await supabase.from('vouchers').select('*').eq('business_id', cleanedCafeId);
+  }
+
+  // If RLS rejects broad cafe query (42501) and we have explicit customer UUIDs, retry narrowed by customer_id
+  if (
+    primaryRes.error &&
+    (primaryRes.error.code === '42501' ||
+      /row-level security|permission denied/i.test(primaryRes.error.message || '')) &&
+    validCustomerIds.length > 0
+  ) {
+    const narrowed = await supabase
+      .from('vouchers')
+      .select('*')
+      .eq('cafe_id', cleanedCafeId)
+      .in('customer_id', validCustomerIds);
+    if (!narrowed.error) {
+      primaryRes = narrowed;
+    } else {
+      primaryRes = narrowed;
+    }
+  }
+
+  if (primaryRes.error) {
+    console.warn('[WAFR DB] fetchVouchersForCustomerDb failed:', {
+      cafeId: cleanedCafeId,
+      code: primaryRes.error.code,
+      message: primaryRes.error.message,
+      details: primaryRes.error.details,
+      hint: primaryRes.error.hint,
+    });
+    return {
+      data: null,
+      ok: false,
+      code: primaryRes.error.code,
+      error: primaryRes.error.message,
+    };
+  }
+
+  const allRows = (primaryRes.data || []) as DbVoucherRow[];
+
+  // If cafe_id query succeeded with 0 rows AND we have known customer UUIDs, also check by customer_id alone
+  // in case a voucher row stores a differently formatted cafe_id/business_id or null cafe_id.
+  if (allRows.length === 0 && validCustomerIds.length > 0) {
+    const byCust = await supabase
+      .from('vouchers')
+      .select('*')
+      .in('customer_id', validCustomerIds);
+    if (!byCust.error && Array.isArray(byCust.data) && byCust.data.length > 0) {
+      const mergedRows = (byCust.data as DbVoucherRow[]).filter((row) => {
+        const rCafe = String(row.cafe_id || row.business_id || '').trim().toLowerCase();
+        return rCafe === normalizedCafeId;
+      });
+      if (mergedRows.length > 0) {
+        const mapped = dedupeAndMap(mergedRows);
+        if (import.meta.env.DEV) {
+          console.debug('[WAFR Vouchers Debug] Recovered vouchers via customer_id lookup:', {
+            cafeId: cleanedCafeId,
+            matchedCount: mapped.length,
+          });
+        }
+        return {data: mapped, ok: true};
+      }
+    }
+  }
+
+  const mapped = dedupeAndMap(allRows);
+  if (import.meta.env.DEV) {
+    console.debug('[WAFR Vouchers Debug] fetchVouchersForCustomerDb:', {
+      cafeId: cleanedCafeId,
+      rawCount: allRows.length,
+      matchedCount: mapped.length,
+      customerIdsCount: validCustomerIds.length,
+    });
+  }
+  return {data: mapped, ok: true};
 }
 
 export async function insertVoucherDb(payload: {
