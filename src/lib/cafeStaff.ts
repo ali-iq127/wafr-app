@@ -1467,3 +1467,27 @@ export async function authenticateStaffMemberDb(input: {
 }
 
 
+
+export function normalizeStaffLoginInputs(identifier: string, pinCode: string) {
+  return {
+    cleanEmailOrContact: identifier.trim().toLowerCase(),
+    cleanPhone: identifier.replace(/\s+/g, ''),
+    cleanPin: pinCode.trim(),
+  };
+}
+
+export function formatStaffAuthErrorMessage(error: unknown): string {
+  const raw =
+    typeof error === 'string'
+      ? error
+      : (error as { code?: string; message?: string } | null)?.message || '';
+  const code = (error as { code?: string } | null)?.code || '';
+  if (
+    code === '42501' ||
+    raw.toLowerCase().includes('row-level security') ||
+    raw.toLowerCase().includes('permission')
+  ) {
+    return 'تعذّر التحقق من جدول cafe_staff بسبب صلاحيات RLS.';
+  }
+  return raw || 'تعذّر تسجيل دخول الموظف أو الكاشير.';
+}
