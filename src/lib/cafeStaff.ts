@@ -1491,3 +1491,37 @@ export function formatStaffAuthErrorMessage(error: unknown): string {
   }
   return raw || 'تعذّر تسجيل دخول الموظف أو الكاشير.';
 }
+export async function verifyStaffLoginRpc(
+  supabase: { rpc: (fn: string, args: Record<string, unknown>) => Promise<{ data: unknown; error: unknown }> },
+  identifier: string,
+  pin: string
+) {
+  const cleaned = normalizeStaffLoginInputs(identifier, pin);
+  const { data, error } = await supabase.rpc('verify_staff_login', {
+    p_identifier: cleaned.identifier,
+    p_pin: cleaned.pin,
+  });
+
+  if (error) {
+    return {
+      ok: false as const,
+      message: formatStaffAuthErrorMessage(error),
+      staff: null,
+    };
+  }
+
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row || typeof row !== 'object') {
+    return {
+      ok: false as const,
+      message: 'البريد الإلكتروني أو كلمة المرور / رمز PIN غير صحيحة. يرجى التحقق والمحاولة مرة أخرى.',
+      staff: null,
+    };
+  }
+
+  return {
+    ok: true as const,
+    message: null,
+    staff: row as { staff_id: string; cafe_id: string; role: string },
+  };
+}
