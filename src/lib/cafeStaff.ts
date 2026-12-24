@@ -1525,3 +1525,70 @@ export async function verifyStaffLoginRpc(
     staff: row as { staff_id: string; cafe_id: string; role: string },
   };
 }
+export function normalizeStaffLoginInputs(identifier: string, pinCode: string) {
+  const cleanedIdentifier = normalizeArabicDigits(identifier).trim();
+  const isEmail = cleanedIdentifier.includes('@');
+  const cleanEmailOrContact = isEmail
+    ? cleanedIdentifier.toLowerCase()
+    : cleanedIdentifier.replace(/\s+/g, '');
+  const cleanPin = normalizePin(pinCode) || '';
+  return {
+    identifier: cleanEmailOrContact,
+    pin: cleanPin,
+    cleanEmailOrContact,
+    cleanPhone: cleanedIdentifier.replace(/\s+/g, ''),
+    cleanPin,
+  };
+}
+
+export function formatStaffAuthErrorMessage(error: unknown): string {
+  const raw =
+    typeof error === 'string'
+      ? error
+      : (error as { code?: string; message?: string } | null)?.message || '';
+  const code = (error as { code?: string } | null)?.code || '';
+  if (
+    code === '42501' ||
+    raw.toLowerCase().includes('row-level security') ||
+    raw.toLowerCase().includes('permission')
+  ) {
+    return 'تعذّر التحقق من جدول cafe_staff بسبب صلاحيات RLS.';
+  }
+  return raw || 'تعذّر تسجيل دخول الموظف أو الكاشير.';
+}
+
+export async function verifyStaffLoginRpc(
+  supabaseClient: typeof supabase,
+  identifier: string,
+  pin: string
+) {
+  const cleaned = normalizeStaffLoginInputs(identifier, pin);
+  const { data, error } = await supabaseClient.rpc('verify_staff_login', {
+    p_identifier: cleaned.identifier,
+    p_pin: cleaned.pin,
+  });
+
+  if (error) {
+    return {
+      ok: false as const,
+      message: formatStaffAuthErrorMessage(error),
+      staff: null,
+    };
+  }
+
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row || typeof row !== 'object') {
+    return {
+      ok: false as const,
+      message:
+        'البريد الإلكتروني أو كلمة المرور / رمز PIN غير صحيحة. يرجى التحقق والمحاولة مرة أخرى.',
+      staff: null,
+    };
+  }
+
+  return {
+    ok: true as const,
+    message: null,
+    staff: row as { staff_id: string; cafe_id: string; role: string },
+  };
+}
