@@ -25,6 +25,7 @@ import {useWafr} from '../context/WafrContext';
 import {BrandMark} from './BrandMark';
 import {SafeImage} from './SafeImage';
 import {QrMismatchConfirmModal} from './QrMismatchConfirmModal';
+import {NotificationToggleCard} from './NotificationToggleCard';
 
 interface NavItem {
   id: AppRoute;
@@ -282,6 +283,8 @@ export function AppShell({children}: {children: React.ReactNode}) {
               <p className="text-[10px] text-[#7EA9FB] mt-0.5">حساب الزبون الموحّد</p>
             </div>
           )}
+
+          <NotificationToggleCard tone="dark" />
 
           <button
             type="button"
@@ -604,6 +607,8 @@ export function AppShell({children}: {children: React.ReactNode}) {
                   </span>
                 </div>
               )}
+
+              <NotificationToggleCard tone="dark" />
 
               <div className="flex gap-2">
                 <button

@@ -31,6 +31,8 @@ import {
   getPlanById,
 } from '../data/demoData';
 import {CafeGpsSettings, normalizeIraqiGovernorate} from '../lib/supabaseDb';
+import {BusinessLogo} from './BusinessLogo';
+import {BusinessLogoPicker} from './BusinessLogoPicker';
 
 interface BusinessDetailsModalProps {
   merchant: Merchant;
@@ -45,6 +47,7 @@ interface BusinessDetailsModalProps {
       ownerPhone: string;
       city: string;
       branches: number;
+      logoUrl?: string | null;
       branchList?: Array<{id?: string; name: string; cashierName?: string; status?: 'نشط' | 'موقوف'}>;
     }
   ) => Promise<{ok: boolean; message?: string}>;
@@ -120,6 +123,7 @@ export function BusinessDetailsModal({
   const [ownerNameDraft, setOwnerNameDraft] = useState(initialOwnerName);
   const [ownerPhoneDraft, setOwnerPhoneDraft] = useState(merchant.ownerPhone?.trim() || '');
   const [cityDraft, setCityDraft] = useState(normalizeIraqiGovernorate(merchant.city));
+  const [logoDraft, setLogoDraft] = useState<string | null>(merchant.logoUrl || null);
   const [branchDrafts, setBranchDrafts] = useState(() =>
     buildInitialBranchDrafts(merchant, branchesList)
   );
@@ -129,6 +133,7 @@ export function BusinessDetailsModal({
     setOwnerNameDraft(initialOwnerName);
     setOwnerPhoneDraft(merchant.ownerPhone?.trim() || '');
     setCityDraft(normalizeIraqiGovernorate(merchant.city));
+    setLogoDraft(merchant.logoUrl || null);
     setBranchDrafts(buildInitialBranchDrafts(merchant, branchesList));
     setGpsEnabled(Boolean(merchant.gpsLockEnabled));
     setGpsLat(
@@ -184,6 +189,7 @@ export function BusinessDetailsModal({
     setOwnerNameDraft(initialOwnerName);
     setOwnerPhoneDraft(merchant.ownerPhone?.trim() || '');
     setCityDraft(normalizeIraqiGovernorate(merchant.city));
+    setLogoDraft(merchant.logoUrl || null);
     setBranchDrafts(buildInitialBranchDrafts(merchant, branchesList));
     setFormError(null);
     setIsEditing(false);
@@ -229,6 +235,7 @@ export function BusinessDetailsModal({
         ownerPhone: normalizedPhone,
         city: normalizeIraqiGovernorate(cityDraft),
         branches: parsedBranches,
+        logoUrl: logoDraft,
         branchList: cleanedBranches,
       });
       if (!res.ok) {
@@ -252,17 +259,27 @@ export function BusinessDetailsModal({
       >
         {/* Header */}
         <div className="bg-[#071022] text-white px-5 sm:px-6 py-5 flex items-start justify-between gap-4 shrink-0">
-          <div className="space-y-1">
-            <div className="inline-flex items-center gap-2 text-xs text-[#7EA9FB] font-medium">
-              <Store className="w-4 h-4" />
-              <span>{isEditing ? 'تعديل بيانات النشاط التجاري' : 'تفاصيل النشاط التجاري'}</span>
+          <div className="flex items-start gap-3.5 min-w-0">
+            <BusinessLogo
+              src={isEditing ? logoDraft : merchant.logoUrl}
+              alt={merchant.name}
+              sizeClass="w-12 h-12"
+              roundedClass="rounded-2xl"
+              iconClass="w-5 h-5"
+              tone="dark"
+            />
+            <div className="space-y-1 min-w-0">
+              <div className="inline-flex items-center gap-2 text-xs text-[#7EA9FB] font-medium">
+                <Store className="w-4 h-4" />
+                <span>{isEditing ? 'تعديل بيانات النشاط التجاري' : 'تفاصيل النشاط التجاري'}</span>
+              </div>
+              <h3 className="text-xl font-bold truncate">{merchant.name}</h3>
+              <span
+                className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${statusBadgeClass}`}
+              >
+                {merchant.status}
+              </span>
             </div>
-            <h3 className="text-xl font-bold">{merchant.name}</h3>
-            <span
-              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${statusBadgeClass}`}
-            >
-              {merchant.status}
-            </span>
           </div>
 
           <button
@@ -284,6 +301,13 @@ export function BusinessDetailsModal({
                   {formError}
                 </div>
               )}
+
+              <BusinessLogoPicker
+                value={logoDraft}
+                businessName={nameDraft || merchant.name}
+                cafeIdHint={merchant.id}
+                onChange={setLogoDraft}
+              />
 
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1.5">

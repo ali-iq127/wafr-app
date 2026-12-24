@@ -2,13 +2,16 @@ import React, {useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {
   AlertCircle,
+  Camera,
   CreditCard,
   Gift,
+  LayoutDashboard,
   Lock,
   Phone,
   Plus,
   Smartphone,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import {useWafr} from '../context/WafrContext';
@@ -31,10 +34,14 @@ import {MerchantClaimCodesSection} from '../components/MerchantClaimCodesSection
 import {MerchantBirthdaySection} from '../components/MerchantBirthdaySection';
 import {MerchantRewardsCatalogSection} from '../components/MerchantRewardsCatalogSection';
 import {MerchantBranchesSection} from '../components/MerchantBranchesSection';
+import {MerchantCustomersSection} from '../components/MerchantCustomersSection';
+import {MerchantStaffRolesSection} from '../components/MerchantStaffRolesSection';
 import {QrMismatchAlertsPanel} from '../components/QrMismatchAlertsPanel';
 import {RewardImagePicker} from '../components/RewardImagePicker';
 import {SafeImage} from '../components/SafeImage';
 import {AddCustomerModal} from '../components/AddCustomerModal';
+import {BusinessLogo} from '../components/BusinessLogo';
+import {BusinessLogoPicker} from '../components/BusinessLogoPicker';
 import {OWNER_READONLY_MESSAGE} from '../lib/supabaseDb';
 import {CustomerProfile, MerchantCampaign, RewardItem, SubscriptionPlanId} from '../types/wafr';
 
@@ -49,6 +56,7 @@ export function MerchantDashboardPage() {
     campaigns,
     merchantRules,
     updateMerchantRules,
+    updateMerchantLogo,
     addMerchantReward,
     addCampaign,
     renewMerchantSubscription,
@@ -71,8 +79,12 @@ export function MerchantDashboardPage() {
   );
   const [previewExpired, setPreviewExpired] = useState(false);
   const [renewPlanId, setRenewPlanId] = useState<SubscriptionPlanId>('vip');
+  const [merchantTab, setMerchantTab] = useState<'overview' | 'customers' | 'staff'>('overview');
 
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
+  const [logoModalOpen, setLogoModalOpen] = useState(false);
+  const [logoDraft, setLogoDraft] = useState<string | null>(null);
+  const [logoSaving, setLogoSaving] = useState(false);
   const [addCustomerModalOpen, setAddCustomerModalOpen] = useState(false);
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerProfile | null>(null);
   const [cmpTitle, setCmpTitle] = useState('');
@@ -111,7 +123,7 @@ export function MerchantDashboardPage() {
   const [newRewardTitle, setNewRewardTitle] = useState('');
   const [newRewardCategory, setNewRewardCategory] = useState<RewardItem['category']>('مشروبات');
   const [newRewardPoints, setNewRewardPoints] = useState('500');
-  const [newRewardValueIqd, setNewRewardValueIqd] = useState('5000');
+  const [newRewardValueIqd, setNewRewardValueIqd] = useState('');
   const [newRewardDesc, setNewRewardDesc] = useState('');
   const [newRewardImage, setNewRewardImage] = useState(getPresetImageForRewardTitle('قهوة مجانية ☕') || '');
   const [newRewardImageCustom, setNewRewardImageCustom] = useState(false);
@@ -155,7 +167,7 @@ export function MerchantDashboardPage() {
       setNewRewardError('يرجى إدخال عدد نقاط صحيح وموجب (أكبر من صفر).');
       return;
     }
-    const parsedValue = normalizePositiveInt(newRewardValueIqd, 5000);
+    const parsedValue = newRewardValueIqd.trim() ? normalizePositiveInt(newRewardValueIqd, 0) : 0;
 
     setNewRewardSubmitting(true);
     try {
@@ -165,7 +177,7 @@ export function MerchantDashboardPage() {
         description: newRewardDesc.trim(),
         category: newRewardCategory,
         pointsCost: parsedPoints,
-        valueIqd: Math.max(500, parsedValue),
+        valueIqd: parsedValue > 0 ? parsedValue : parsedPoints * POINT_VALUE_IQD,
         isActive: true,
         imageUrl: newRewardImage,
       });
@@ -176,7 +188,7 @@ export function MerchantDashboardPage() {
       setNewRewardTitle('');
       setNewRewardDesc('');
       setNewRewardPoints('500');
-      setNewRewardValueIqd('5000');
+      setNewRewardValueIqd('');
       setNewRewardImage(getPresetImageForRewardTitle('قهوة مجانية ☕') || '');
       setNewRewardImageCustom(false);
       setNewRewardError(null);
@@ -227,15 +239,40 @@ export function MerchantDashboardPage() {
     <div className="space-y-6">
       {/* Page Heading & Cafe Switcher */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold text-[#071022]">
-            {activeMerchant.name} — لوحة النشاط التجاري
-          </h2>
-          <p className="text-sm text-slate-500 mt-1">
-            {activeMerchant.city} · {activeMerchant.branches}{' '}
-            {activeMerchant.branches === 1 ? 'فرع' : 'فروع'} · {activePlan.name} (
-            {formatMonthlyBillingLabel(activeMerchant.planId, activeMerchant.branches)})
-          </p>
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="relative shrink-0">
+            <BusinessLogo
+              src={activeMerchant.logoUrl}
+              alt={activeMerchant.name}
+              sizeClass="w-14 h-14"
+              roundedClass="rounded-2xl"
+              iconClass="w-6 h-6"
+            />
+            {(isAdmin || isOwner) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLogoDraft(activeMerchant.logoUrl || null);
+                  setLogoModalOpen(true);
+                }}
+                title="تعديل شعار النشاط"
+                aria-label="تعديل شعار النشاط"
+                className="w-6 h-6 rounded-full bg-[#1D63ED] hover:bg-[#2E73F7] text-white border-2 border-white shadow-sm flex items-center justify-center absolute -bottom-1 -left-1 cursor-pointer"
+              >
+                <Camera className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-2xl font-bold text-[#071022] truncate">
+              {activeMerchant.name} — لوحة النشاط التجاري
+            </h2>
+            <p className="text-sm text-slate-500 mt-1">
+              {activeMerchant.city} · {activeMerchant.branches}{' '}
+              {activeMerchant.branches === 1 ? 'فرع' : 'فروع'} · {activePlan.name} (
+              {formatMonthlyBillingLabel(activeMerchant.planId, activeMerchant.branches)})
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -279,6 +316,19 @@ export function MerchantDashboardPage() {
                 <UserPlus className="w-4 h-4" />
                 <span>إضافة زبون جديد</span>
               </button>
+              {(isAdmin || isOwner) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLogoDraft(activeMerchant.logoUrl || null);
+                    setLogoModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 h-10 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#071022] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Camera className="w-4 h-4 text-[#1D63ED]" />
+                  <span>شعار النشاط</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setCampaignModalOpen(true)}
@@ -387,7 +437,63 @@ export function MerchantDashboardPage() {
         </section>
       ) : (
         <>
-          {/* Rule 1: Owner Read-Only Analytics Banner & Summary */}
+          {/* Merchant Dashboard Tabs */}
+          <div
+            role="tablist"
+            aria-label="أقسام لوحة التاجر"
+            className="flex items-center gap-2 border-b border-slate-200 pb-px overflow-x-auto"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={merchantTab === 'overview'}
+              onClick={() => setMerchantTab('overview')}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                merchantTab === 'overview'
+                  ? 'border-[#1D63ED] text-[#1D63ED]'
+                  : 'border-transparent text-slate-500 hover:text-[#071022]'
+              }`}
+            >
+              <LayoutDashboard className="w-4 h-4" />
+              <span>نظرة عامة والإدارة</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={merchantTab === 'customers'}
+              onClick={() => setMerchantTab('customers')}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                merchantTab === 'customers'
+                  ? 'border-[#1D63ED] text-[#1D63ED]'
+                  : 'border-transparent text-slate-500 hover:text-[#071022]'
+              }`}
+            >
+              <Users className="w-4 h-4" />
+              <span>الزبائن والإشعارات ({visibleCustomers.length})</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={merchantTab === 'staff'}
+              onClick={() => setMerchantTab('staff')}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                merchantTab === 'staff'
+                  ? 'border-[#1D63ED] text-[#1D63ED]'
+                  : 'border-transparent text-slate-500 hover:text-[#071022]'
+              }`}
+            >
+              <Users className="w-4 h-4" />
+              <span>الموظفين والأدوار والصلاحيات</span>
+            </button>
+          </div>
+
+          {merchantTab === 'staff' ? (
+            <MerchantStaffRolesSection merchant={activeMerchant} />
+          ) : merchantTab === 'customers' ? (
+            <MerchantCustomersSection merchant={activeMerchant} />
+          ) : (
+            <>
+              {/* Rule 1: Owner Read-Only Analytics Banner & Summary */}
           {isOwner && (
             <section className="space-y-4">
               <div className="rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3.5 flex items-center gap-3 text-xs sm:text-sm font-semibold text-amber-900">
@@ -725,6 +831,8 @@ export function MerchantDashboardPage() {
               </tbody>
             </table>
           </section>
+            </>
+          )}
         </>
       )}
 
@@ -841,13 +949,16 @@ export function MerchantDashboardPage() {
                     </div>
                     <div>
                       <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                        القيمة (د.ع)
+                        قيمة الخصم (د.ع) — اختياري
                       </label>
                       <input
                         type="text"
                         inputMode="numeric"
                         value={newRewardValueIqd}
                         onChange={(e) => setNewRewardValueIqd(normalizeArabicDigits(e.target.value))}
+                        placeholder={String(
+                          (normalizePositiveInt(newRewardPoints, 0) || 500) * POINT_VALUE_IQD
+                        )}
                         className="w-full h-10 px-2.5 rounded-lg border border-slate-200 text-xs tabular-nums"
                       />
                     </div>
@@ -1075,6 +1186,68 @@ export function MerchantDashboardPage() {
         cafeId={activeMerchant.id}
         cafeName={activeMerchant.name}
       />
+      {logoModalOpen &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[120] bg-[#040914]/65 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setLogoModalOpen(false)}
+          >
+            <div
+              className="w-full max-w-md bg-white rounded-2xl shadow-2xl p-6 space-y-5 animate-modal-enter"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-[#071022]">شعار النشاط التجاري</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">{activeMerchant.name}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLogoModalOpen(false)}
+                  className="w-9 h-9 rounded-lg hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                  aria-label="إغلاق"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <BusinessLogoPicker
+                value={logoDraft}
+                businessName={activeMerchant.name}
+                cafeIdHint={activeMerchant.id}
+                onChange={setLogoDraft}
+              />
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={logoSaving}
+                  onClick={async () => {
+                    setLogoSaving(true);
+                    try {
+                      const res = await updateMerchantLogo(activeMerchant.id, logoDraft);
+                      if (res.ok) setLogoModalOpen(false);
+                    } finally {
+                      setLogoSaving(false);
+                    }
+                  }}
+                  className="h-10 px-5 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {logoSaving ? 'جارٍ الحفظ...' : 'حفظ الشعار'}
+                </button>
+                <button
+                  type="button"
+                  disabled={logoSaving}
+                  onClick={() => setLogoModalOpen(false)}
+                  className="h-10 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-[#071022] cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

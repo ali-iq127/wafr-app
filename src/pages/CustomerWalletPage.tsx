@@ -40,6 +40,8 @@ import {SafeImage} from '../components/SafeImage';
 import {CustomerAuthView} from '../components/CustomerAuthView';
 import {CustomerBusinessesHub} from '../components/CustomerBusinessesHub';
 import {VoucherQrModal} from '../components/VoucherQrModal';
+import {BusinessLogo} from '../components/BusinessLogo';
+import {CustomerNotificationsInbox} from '../components/CustomerNotificationsInbox';
 import {getUnifiedCafeRewards} from '../lib/supabaseDb';
 import {ActiveVoucher} from '../types/wafr';
 
@@ -332,6 +334,12 @@ export function CustomerWalletPage() {
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>محفظة مستقلة خاصة بـ {selectedCafe.name} فقط</span>
           </span>
+          <CustomerNotificationsInbox
+            cafeId={selectedCafe.id}
+            customerId={cafeCustomer?.id}
+            tone="light"
+            label="إشعاراتي"
+          />
           <button
             type="button"
             onClick={() => void customerSignOut()}
@@ -346,15 +354,13 @@ export function CustomerWalletPage() {
       {/* Business Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5">
         <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-14 h-14 rounded-2xl overflow-hidden border border-slate-200 bg-[#071022] shrink-0">
-            <SafeImage
-              src={selectedCafe.rewardImageUrl}
-              alt={selectedCafe.name}
-              fallbackIcon="gift"
-              compact
-              className="w-full h-full object-cover"
-            />
-          </div>
+          <BusinessLogo
+            src={selectedCafe.logoUrl}
+            alt={selectedCafe.name}
+            sizeClass="w-14 h-14"
+            roundedClass="rounded-2xl"
+            iconClass="w-6 h-6"
+          />
           <div className="min-w-0">
             <h2 className="text-xl sm:text-2xl font-bold text-[#071022] truncate">
               {selectedCafe.name}

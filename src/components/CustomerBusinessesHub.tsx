@@ -18,6 +18,9 @@ import {useWafr} from '../context/WafrContext';
 import {IRAQI_GOVERNORATES} from '../data/demoData';
 import {normalizeIraqiGovernorate} from '../lib/supabaseDb';
 import {SafeImage} from './SafeImage';
+import {BusinessLogo} from './BusinessLogo';
+import {NotificationToggleCard} from './NotificationToggleCard';
+import {CustomerNotificationsInbox} from './CustomerNotificationsInbox';
 import {Merchant} from '../types/wafr';
 
 function formatGovernorate(city?: string | null): string {
@@ -162,17 +165,15 @@ export function CustomerBusinessesHub({onSelectBusiness}: CustomerBusinessesHubP
         key={merchant.id}
         className="group text-right bg-white rounded-2xl border border-slate-200 hover:border-[#1D63ED] hover:shadow-md transition-all p-5 flex flex-col justify-between gap-4"
       >
-        {/* Top row: Image, Business Name, City */}
+        {/* Top row: Logo, Business Name, City */}
         <div className="flex items-start gap-3.5 w-full">
-          <div className="w-14 h-14 rounded-2xl overflow-hidden border border-slate-200 bg-[#071022] shrink-0">
-            <SafeImage
-              src={merchant.rewardImageUrl}
-              alt={merchant.name}
-              fallbackIcon="gift"
-              compact
-              className="w-full h-full object-cover"
-            />
-          </div>
+          <BusinessLogo
+            src={merchant.logoUrl}
+            alt={merchant.name}
+            sizeClass="w-14 h-14"
+            roundedClass="rounded-2xl"
+            iconClass="w-6 h-6"
+          />
           <div className="flex-1 min-w-0">
             <div className="flex items-start justify-between gap-2">
               <h3 className="text-base font-bold text-[#071022] group-hover:text-[#1D63ED] transition-colors truncate">
@@ -291,6 +292,14 @@ export function CustomerBusinessesHub({onSelectBusiness}: CustomerBusinessesHubP
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <CustomerNotificationsInbox
+              customerIds={enrichedBusinesses
+                .filter((item) => item.isJoined)
+                .map((item) => getCustomerRecordForCafe(item.merchant.id)?.id || '')
+                .filter(Boolean)}
+              tone="dark"
+              label="إشعاراتي"
+            />
             <button
               type="button"
               onClick={() => void customerSignOut()}
@@ -340,49 +349,8 @@ export function CustomerBusinessesHub({onSelectBusiness}: CustomerBusinessesHubP
           </div>
         </div>
 
-        <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 px-5 py-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <span
-              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                pushPermission === 'granted'
-                  ? 'bg-emerald-50 text-emerald-700'
-                  : pushPermission === 'denied'
-                    ? 'bg-rose-50 text-rose-600'
-                    : 'bg-[#F4F7FB] text-[#1D63ED]'
-              }`}
-            >
-              {pushPermission === 'denied' ? (
-                <BellOff className="w-4 h-4" />
-              ) : (
-                <Bell className="w-4 h-4" />
-              )}
-            </span>
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#071022] truncate">إشعارات العروض</p>
-              <p className="text-[11px] text-slate-500 truncate">
-                {pushPermission === 'granted'
-                  ? 'مفعّلة الآن'
-                  : pushPermission === 'denied'
-                    ? 'مرفوضة من المتصفح'
-                    : 'غير مفعّلة بعد'}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void requestPushPermission()}
-            disabled={pushPermission === 'granted' || pushPermission === 'unsupported'}
-            className={`h-9 px-3.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-              pushPermission === 'granted'
-                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
-                : pushPermission === 'unsupported'
-                  ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                  : 'bg-[#1D63ED] hover:bg-[#2E73F7] text-white cursor-pointer'
-            }`}
-          >
-            {pushPermission === 'granted' ? 'مفعّلة' : 'تفعيل'}
-          </button>
+        <div className="lg:col-span-5">
+          <NotificationToggleCard tone="light" />
         </div>
       </div>
 

@@ -111,6 +111,7 @@ import {
   toCustomerAuthEmail,
   updateCafeDetailsDb,
   updateCafeGpsSettingsDb,
+  updateCafeLogoDb,
   updateCafeMerchantFieldsDb,
   updateCafeRewardPercentageDb,
   updateCafeSubscriptionDb,
@@ -119,6 +120,7 @@ import {
   verifyAndConsumeClaimCodeDb,
   verifyBranchGeofence,
 } from '../lib/supabaseDb';
+import {removeCafeLogoLocal, saveCafeLogoLocal} from '../lib/businessLogo';
 import {
   RewardsSubView,
   clearCustomerNavHash,
@@ -128,6 +130,39 @@ import {
   routeToCustomerTab,
   saveCustomerNavState,
 } from '../lib/customerNavState';
+import {
+  MatchedStaffCafeOption,
+  STAFF_ROLE_LABELS,
+  authenticateStaffAcrossBusinessesDb,
+  buildStaffSessionFromMember,
+  clearActiveStaffSession,
+  readLastActiveStaffSession,
+  saveActiveStaffSession,
+} from '../lib/cafeStaff';
+
+const PORTAL_STAFF_SESSION_FLAG = 'wafr_portal_staff_session_active_v1';
+
+function setPortalStaffSessionFlag(active: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (active) {
+      window.localStorage.setItem(PORTAL_STAFF_SESSION_FLAG, '1');
+    } else {
+      window.localStorage.removeItem(PORTAL_STAFF_SESSION_FLAG);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function hasPortalStaffSessionFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(PORTAL_STAFF_SESSION_FLAG) === '1';
+  } catch {
+    return false;
+  }
+}
 
 interface ToastMessage {
   id: number;
@@ -164,6 +199,18 @@ export interface PendingQrConfirm {
   latitude?: number;
   longitude?: number;
 }
+
+export function isRunningInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export const IFRAME_NOTIFICATIONS_NOTICE =
+  'الإشعارات لا تعمل داخل معاينة AI Studio، افتح التطبيق في تبويب مستقل أو بعد النشر لتفعيلها.';
 
 function getBrowserNotificationPermission(): PushPermissionStatus {
   if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -225,7 +272,15 @@ interface WafrContextValue {
   authLoading: boolean;
   authError: string | null;
   clearAuthError: () => void;
-  signInWithPassword: (email: string, password: string) => Promise<{ok: boolean; message?: string}>;
+  signInWithPassword: (
+    identifier: string,
+    password: string
+  ) => Promise<{
+    ok: boolean;
+    message?: string;
+    staffMatches?: MatchedStaffCafeOption[];
+  }>;
+  completeStaffPortalLogin: (option: MatchedStaffCafeOption) => Promise<{ok: boolean; message?: string}>;
   signOut: () => Promise<void>;
   customerAuthProfile: CustomerAuthProfile | null;
   customerMembershipsLoading: boolean;
@@ -301,6 +356,14 @@ interface WafrContextValue {
   birthdayFocusRequest: BirthdayFocusRequest | null;
   clearBirthdayFocusRequest: () => void;
   requestPushPermission: () => Promise<PushPermissionStatus>;
+  sendBrowserNotification: (event: {
+    key: string;
+    title: string;
+    body: string;
+    icon?: string;
+    forceTest?: boolean;
+  }) => boolean;
+  sendTestBrowserNotification: () => {ok: boolean; message: string};
   triggerBirthdayPushNotification: (merchantId: string, customerId?: string) => void;
   openBirthdayGiftFromPush: (merchantId: string, customerId: string) => void;
   updateCustomerBirthDate: (customerId: string, day: number, month: number) => boolean;
@@ -355,9 +418,14 @@ interface WafrContextValue {
       ownerPhone: string;
       city: string;
       branches: number;
+      logoUrl?: string | null;
       branchList?: Array<{id?: string; name: string; cashierName?: string; status?: 'نشط' | 'موقوف'}>;
     }
   ) => Promise<{ok: boolean; message?: string}>;
+  updateMerchantLogo: (
+    merchantId: string,
+    logoUrl: string | null
+  ) => Promise<{ok: boolean; syncedRemote?: boolean; message?: string}>;
   updateMerchantGpsSettings: (
     merchantId: string,
     settings: CafeGpsSettings
@@ -423,6 +491,7 @@ interface WafrContextValue {
     contactName: string;
     rewardRatePercent: number;
     planId: SubscriptionPlanId;
+    logoUrl?: string | null;
     onPersisted?: (merchant: Merchant, branches: MerchantBranchRecord[]) => void;
   }) => {
     ok: boolean;
@@ -624,6 +693,88 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   const [pushBanner, setPushBanner] = useState<PushBannerPayload | null>(null);
   const [birthdayFocusRequest, setBirthdayFocusRequest] =
     useState<BirthdayFocusRequest | null>(null);
+  const sentBrowserNotificationsRef = useRef<Set<string>>(new Set());
+
+  const sendBrowserNotification = useCallback(
+    (event: {
+      key: string;
+      title: string;
+      body: string;
+      icon?: string;
+      forceTest?: boolean;
+    }): boolean => {
+      if (typeof window === 'undefined' || !('Notification' in window)) {
+        setPushPermission('unsupported');
+        return false;
+      }
+      const perm = Notification.permission as PushPermissionStatus;
+      setPushPermission(perm);
+      if (perm !== 'granted') return false;
+
+      if (!event.forceTest && sentBrowserNotificationsRef.current.has(event.key)) {
+        return false;
+      }
+
+      try {
+        const notif = new Notification(event.title, {
+          body: event.body,
+          icon: event.icon || undefined,
+          dir: 'rtl',
+          lang: 'ar',
+          tag: event.key,
+        });
+        notif.onclick = () => {
+          try {
+            window.focus();
+          } catch {
+            // ignore focus restrictions
+          }
+          notif.close();
+        };
+        if (!event.forceTest) {
+          sentBrowserNotificationsRef.current.add(event.key);
+          if (sentBrowserNotificationsRef.current.size > 200) {
+            const firstKey = sentBrowserNotificationsRef.current.values().next().value;
+            if (firstKey) sentBrowserNotificationsRef.current.delete(firstKey);
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    []
+  );
+
+  const sendTestBrowserNotification = useCallback((): {ok: boolean; message: string} => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setPushPermission('unsupported');
+      return {ok: false, message: 'المتصفح لا يدعم إشعارات سطح المكتب.'};
+    }
+    const perm = Notification.permission as PushPermissionStatus;
+    setPushPermission(perm);
+    if (perm !== 'granted') {
+      if (isRunningInIframe()) {
+        return {ok: false, message: IFRAME_NOTIFICATIONS_NOTICE};
+      }
+      return {
+        ok: false,
+        message:
+          perm === 'denied'
+            ? 'الإشعارات محظورة من إعدادات المتصفح.'
+            : 'فعّل الإشعارات أولاً لإرسال إشعار تجريبي.',
+      };
+    }
+    const sent = sendBrowserNotification({
+      key: `wafr-test-${Date.now()}`,
+      title: 'إشعار تجريبي من WAFR | وفر',
+      body: 'إشعارات المتصفح تعمل بنجاح وستصلك تحديثات النقاط والقسائم فوراً.',
+      forceTest: true,
+    });
+    return sent
+      ? {ok: true, message: 'تم إرسال إشعار تجريبي بنجاح.'}
+      : {ok: false, message: 'تعذر عرض الإشعار التجريبي في هذا المتصفح.'};
+  }, [sendBrowserNotification]);
 
   const dismissPushBanner = useCallback(() => setPushBanner(null), []);
   const clearBirthdayFocusRequest = useCallback(() => setBirthdayFocusRequest(null), []);
@@ -1041,8 +1192,25 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         if (session?.user) {
           await loadSessionProfile(session);
         } else if (active) {
-          setAuthUserProfile(null);
-          setCustomerAuthProfile(null);
+          const restoredStaff = hasPortalStaffSessionFlag()
+            ? readLastActiveStaffSession()
+            : null;
+          if (restoredStaff?.cafeId) {
+            setAuthUserProfile({
+              id: `cafe_staff:${restoredStaff.staffId}`,
+              role: 'staff',
+              cafeId: restoredStaff.cafeId,
+              fullName: restoredStaff.fullName,
+              email: restoredStaff.contact || null,
+              branchName: restoredStaff.cafeName || null,
+              authSource: 'cafe_staff_pin',
+            });
+            setCustomerAuthProfile(null);
+          } else {
+            setPortalStaffSessionFlag(false);
+            setAuthUserProfile(null);
+            setCustomerAuthProfile(null);
+          }
         }
       } catch {
         if (active) {
@@ -1077,15 +1245,173 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
     };
   }, [buildCustomerAuthProfile]);
 
-  const signInWithPassword = useCallback(
-    async (email: string, password: string): Promise<{ok: boolean; message?: string}> => {
+  const finalizeCafeStaffPortalLogin = useCallback(
+    async (
+      session: ReturnType<typeof buildStaffSessionFromMember>,
+      cafeNameHint?: string
+    ): Promise<{ok: boolean; message?: string}> => {
+      saveActiveStaffSession(session);
+      setPortalStaffSessionFlag(true);
+      const staffProfile: AuthUserProfile = {
+        id: `cafe_staff:${session.staffId}`,
+        role: 'staff',
+        cafeId: session.cafeId,
+        fullName: session.fullName,
+        email: session.contact || null,
+        branchName: cafeNameHint || session.cafeName || null,
+        authSource: 'cafe_staff_pin',
+      };
+      activeSessionTokenRef.current = null;
+      setAuthUserProfile(staffProfile);
+      setCustomerAuthProfile(null);
       setAuthError(null);
+      await refreshFromSupabase();
+      setRouteRaw('employee');
+      window.scrollTo({top: 0, behavior: 'smooth'});
+      const resolvedCafeName =
+        cafeNameHint ||
+        session.cafeName ||
+        merchantsRef.current.find((m) => m.id === session.cafeId)?.name ||
+        'النشاط التجاري';
+      setToast({
+        id: Date.now(),
+        title: `مرحباً ${session.fullName}`,
+        detail: `تم تسجيل الدخول بدور «${STAFF_ROLE_LABELS[session.role]}» في ${resolvedCafeName}`,
+        tone: 'success',
+      });
+      return {ok: true};
+    },
+    [refreshFromSupabase]
+  );
+
+  const completeStaffPortalLogin = useCallback(
+    async (option: MatchedStaffCafeOption): Promise<{ok: boolean; message?: string}> => {
+      const session = buildStaffSessionFromMember(option.member, 'contact', option.cafeName);
+      return finalizeCafeStaffPortalLogin(session, option.cafeName);
+    },
+    [finalizeCafeStaffPortalLogin]
+  );
+
+  const signInWithPassword = useCallback(
+    async (
+      identifier: string,
+      password: string
+    ): Promise<{
+      ok: boolean;
+      message?: string;
+      staffMatches?: MatchedStaffCafeOption[];
+    }> => {
+      setAuthError(null);
+      const cleanedIdentifier = identifier.trim();
+      const cleanedPassword = normalizePasswordDigits(password);
+      const isEmail = cleanedIdentifier.includes('@');
+      const isNumericPin = /^\d+$/.test(cleanedPassword.trim());
+
       try {
-        const {data, error} = await supabase.auth.signInWithPassword({
-          email: email.trim().toLowerCase(),
-          password: normalizePasswordDigits(password),
-        });
-        if (error || !data.user) {
+        // 1) For email inputs, verify standard Admin / Owner / Supabase Auth accounts first
+        let authFallbackEligible = !isEmail;
+        if (isEmail) {
+          const {data, error} = await supabase.auth.signInWithPassword({
+            email: cleanedIdentifier.toLowerCase(),
+            password: cleanedPassword,
+          });
+          if (!error && data.user) {
+            const {profile, error: profileError} = await fetchUserProfileDb(
+              data.user.id,
+              data.user.email,
+              data.session?.access_token
+            );
+            if (!profile || profileError) {
+              await supabase.auth.signOut();
+              const message =
+                profileError ||
+                'حسابك غير مفعّل أو لم تُحدّد له صلاحية بعد. يرجى التواصل مع إدارة المنصة.';
+              setAuthUserProfile(null);
+              setCustomerAuthProfile(null);
+              setAuthError(message);
+              return {ok: false, message};
+            }
+
+            let finalProfile: AuthUserProfile = profile;
+            // Rule 2: Prevent opening a cashier/branch account from another branch or unauthorized device
+            if (profile.role === 'staff' && profile.cafeId) {
+              const deviceId = getOrCreateDeviceId();
+              const binding = await fetchUserBranchBindingDb(profile.id);
+              const cafeMerchant = merchantsRef.current.find((m) => m.id === profile.cafeId);
+              const firstBranch = readCafeBranchesLocal(profile.cafeId)[0];
+              const assignedBranchName =
+                binding.branchName || firstBranch?.name || cafeMerchant?.name || 'الفرع الأول';
+              const branchMessage = `هذا الحساب خاص بفرع ${assignedBranchName} فقط`;
+
+              const urlBranch = readInitialQrBranchId();
+              const branchParamMismatch =
+                Boolean(urlBranch) &&
+                urlBranch!.toLowerCase() !== (firstBranch?.id || '').toLowerCase() &&
+                urlBranch!.toLowerCase() !== assignedBranchName.toLowerCase();
+
+              let outsideGps = false;
+              if (cafeMerchant?.gpsLockEnabled) {
+                const geoCheck = await verifyBranchGeofence(cafeMerchant);
+                if (!geoCheck.ok && geoCheck.reason === 'outside') {
+                  outsideGps = true;
+                }
+              }
+
+              if (
+                (binding.boundDeviceId && binding.boundDeviceId !== deviceId) ||
+                branchParamMismatch ||
+                outsideGps
+              ) {
+                await supabase.auth.signOut();
+                setAuthUserProfile(null);
+                setCustomerAuthProfile(null);
+                setAuthError(branchMessage);
+                return {ok: false, message: branchMessage};
+              }
+
+              if (!binding.boundDeviceId) {
+                void bindUserDeviceDb(profile.id, deviceId);
+              }
+              finalProfile = {
+                ...profile,
+                branchName: assignedBranchName,
+                boundDeviceId: binding.boundDeviceId || deviceId,
+                authSource: 'supabase_auth',
+              };
+            } else {
+              finalProfile = {
+                ...profile,
+                authSource: 'supabase_auth',
+              };
+            }
+
+            // Issue a fresh unique session_token for branch/owner/staff accounts to end previous sessions
+            if (profile.role === 'staff' || profile.role === 'owner') {
+              const freshToken = generateSessionToken();
+              activeSessionTokenRef.current = freshToken;
+              setActiveSessionTokenLocal(profile.id, freshToken);
+              await updateUserSessionTokenDb(profile.id, freshToken);
+            } else {
+              activeSessionTokenRef.current = null;
+            }
+
+            setPortalStaffSessionFlag(false);
+            setAuthUserProfile(finalProfile);
+            setCustomerAuthProfile(null);
+            setAuthError(null);
+            await refreshFromSupabase();
+
+            if (profile.role === 'admin') {
+              setRouteRaw('admin');
+            } else if (profile.role === 'owner') {
+              setRouteRaw('merchant');
+            } else {
+              setRouteRaw('employee');
+            }
+            window.scrollTo({top: 0, behavior: 'smooth'});
+            return {ok: true};
+          }
+
           const isExpectedCredentialError =
             error?.code === 'invalid_credentials' ||
             error?.code === 'email_not_confirmed' ||
@@ -1096,99 +1422,64 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               message: error?.message,
               status: error?.status,
             });
+            const message = mapAuthErrorMessage(error?.message);
+            setAuthError(message);
+            return {ok: false, message};
           }
-          const message = mapAuthErrorMessage(error?.message);
-          setAuthError(message);
-          return {ok: false, message};
+
+          authFallbackEligible = true;
         }
 
-        const {profile, error: profileError} = await fetchUserProfileDb(
-          data.user.id,
-          data.user.email,
-          data.session?.access_token
-        );
-        if (!profile || profileError) {
-          await supabase.auth.signOut();
-          const message =
-            profileError ||
-            'حسابك غير مفعّل أو لم تُحدّد له صلاحية بعد. يرجى التواصل مع إدارة المنصة.';
-          setAuthUserProfile(null);
-          setCustomerAuthProfile(null);
-          setAuthError(message);
-          return {ok: false, message};
-        }
+        // 2) Fallback: check public.cafe_staff (email or phone + PIN)
+        if (authFallbackEligible && (!isEmail || isNumericPin)) {
+          const pinInput = cleanedPassword.trim();
+          if (!isNumericPin && !isEmail) {
+            const message = 'رمز PIN للموظف يجب أن يتكون من أرقام فقط (مثال: 4 أرقام).';
+            setAuthError(message);
+            return {ok: false, message};
+          }
 
-        let finalProfile: AuthUserProfile = profile;
-        // Rule 2: Prevent opening a cashier/branch account from another branch or unauthorized device
-        if (profile.role === 'staff' && profile.cafeId) {
-          const deviceId = getOrCreateDeviceId();
-          const binding = await fetchUserBranchBindingDb(profile.id);
-          const cafeMerchant = merchantsRef.current.find((m) => m.id === profile.cafeId);
-          const firstBranch = readCafeBranchesLocal(profile.cafeId)[0];
-          const assignedBranchName =
-            binding.branchName || firstBranch?.name || cafeMerchant?.name || 'الفرع الأول';
-          const branchMessage = `هذا الحساب خاص بفرع ${assignedBranchName} فقط`;
+          const staffRes = await authenticateStaffAcrossBusinessesDb({
+            identifier: cleanedIdentifier,
+            pinCode: pinInput,
+            knownCafes: merchantsRef.current.map((m) => ({
+              id: m.id,
+              name: m.name,
+              city: m.city,
+            })),
+          });
 
-          const urlBranch = readInitialQrBranchId();
-          const branchParamMismatch =
-            Boolean(urlBranch) &&
-            urlBranch!.toLowerCase() !== (firstBranch?.id || '').toLowerCase() &&
-            urlBranch!.toLowerCase() !== assignedBranchName.toLowerCase();
+          if (staffRes.reason === 'multiple_matches' && staffRes.matches && staffRes.matches.length > 1) {
+            setAuthError(null);
+            return {
+              ok: false,
+              message: staffRes.message,
+              staffMatches: staffRes.matches,
+            };
+          }
 
-          let outsideGps = false;
-          if (cafeMerchant?.gpsLockEnabled) {
-            const geoCheck = await verifyBranchGeofence(cafeMerchant);
-            if (!geoCheck.ok && geoCheck.reason === 'outside') {
-              outsideGps = true;
-            }
+          if (staffRes.ok && staffRes.session) {
+            return finalizeCafeStaffPortalLogin(staffRes.session, staffRes.session.cafeName);
           }
 
           if (
-            (binding.boundDeviceId && binding.boundDeviceId !== deviceId) ||
-            branchParamMismatch ||
-            outsideGps
+            !isEmail ||
+            staffRes.reason === 'inactive' ||
+            staffRes.reason === 'invalid_pin' ||
+            staffRes.reason === 'pin_not_set'
           ) {
-            await supabase.auth.signOut();
-            setAuthUserProfile(null);
-            setCustomerAuthProfile(null);
-            setAuthError(branchMessage);
-            return {ok: false, message: branchMessage};
+            const message =
+              staffRes.message ||
+              'تعذر تسجيل الدخول. يرجى التحقق من البريد الإلكتروني أو رقم الهاتف ورمز PIN.';
+            setAuthError(message);
+            return {ok: false, message};
           }
-
-          if (!binding.boundDeviceId) {
-            void bindUserDeviceDb(profile.id, deviceId);
-          }
-          finalProfile = {
-            ...profile,
-            branchName: assignedBranchName,
-            boundDeviceId: binding.boundDeviceId || deviceId,
-          };
         }
 
-        // Issue a fresh unique session_token for branch/owner/staff accounts to end previous sessions
-        if (profile.role === 'staff' || profile.role === 'owner') {
-          const freshToken = generateSessionToken();
-          activeSessionTokenRef.current = freshToken;
-          setActiveSessionTokenLocal(profile.id, freshToken);
-          await updateUserSessionTokenDb(profile.id, freshToken);
-        } else {
-          activeSessionTokenRef.current = null;
-        }
-
-        setAuthUserProfile(finalProfile);
-        setCustomerAuthProfile(null);
-        setAuthError(null);
-        await refreshFromSupabase();
-
-        if (profile.role === 'admin') {
-          setRouteRaw('admin');
-        } else if (profile.role === 'owner') {
-          setRouteRaw('merchant');
-        } else {
-          setRouteRaw('employee');
-        }
-        window.scrollTo({top: 0, behavior: 'smooth'});
-        return {ok: true};
+        const fallbackMessage =
+          'البريد الإلكتروني أو كلمة المرور / رمز PIN غير صحيحة. يرجى التحقق والمحاولة مرة أخرى.';
+        setAuthError(fallbackMessage);
+        return {ok: false, message: fallbackMessage};
       } catch (err) {
         console.error('[WAFR Auth] Unexpected sign-in exception:', err);
         const message = 'تعذر الاتصال بالخادم حالياً. يرجى المحاولة مرة أخرى.';
@@ -1196,7 +1487,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         return {ok: false, message};
       }
     },
-    [refreshFromSupabase]
+    [finalizeCafeStaffPortalLogin, refreshFromSupabase]
   );
 
   const customerSignIn = useCallback(
@@ -1498,7 +1789,12 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
   // Watch single-session lock for branch/owner/staff accounts across devices (DB poll) and tabs (storage event)
   useEffect(() => {
     const profile = authUserProfile;
-    if (!profile || (profile.role !== 'staff' && profile.role !== 'owner')) return;
+    if (
+      !profile ||
+      profile.authSource === 'cafe_staff_pin' ||
+      (profile.role !== 'staff' && profile.role !== 'owner')
+    )
+      return;
 
     let cancelled = false;
     const storageKey = getSessionTokenStorageKey(profile.id);
@@ -1568,8 +1864,14 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
   const signOut = useCallback(async () => {
     const currentId = authUserProfile?.id;
-    if (currentId) {
+    const currentCafeId = authUserProfile?.cafeId;
+    const currentAuthSource = authUserProfile?.authSource;
+    if (currentId && currentAuthSource !== 'cafe_staff_pin') {
       clearActiveSessionTokenLocal(currentId);
+    }
+    if (currentAuthSource === 'cafe_staff_pin') {
+      clearActiveStaffSession(currentCafeId);
+      setPortalStaffSessionFlag(false);
     }
     activeSessionTokenRef.current = null;
     try {
@@ -1591,7 +1893,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       title: 'تم تسجيل الخروج بنجاح',
       tone: 'info',
     });
-  }, [authUserProfile?.id, setSelectedCustomerBranchId, setSelectedCustomerCafeId]);
+  }, [
+    authUserProfile?.authSource,
+    authUserProfile?.cafeId,
+    authUserProfile?.id,
+    setSelectedCustomerBranchId,
+    setSelectedCustomerCafeId,
+  ]);
 
   const notify = useCallback(
     (title: string, detail?: string, tone: ToastMessage['tone'] = 'success') => {
@@ -2992,13 +3300,26 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         `رقم المرجع: ${reference}`,
         'success'
       );
+      sendBrowserNotification({
+        key: `pts-${reference}`,
+        title: `تم منح ${pointsEarned.toLocaleString('en-US')} نقطة جديدة`,
+        body: `${merchant.name} · ${customer.name} · المرجع: ${reference}`,
+        icon: merchant.logoUrl,
+      });
       return {pointsEarned, reference};
     },
-    [authUserProfile?.role, notify, state.customers, state.merchants, supabaseConnection.status]
+    [
+      authUserProfile?.role,
+      notify,
+      sendBrowserNotification,
+      state.customers,
+      state.merchants,
+      supabaseConnection.status,
+    ]
   );
 
   const addStampToCard = useCallback(
-    (cardId: string, employeeName = 'محمد طارق') => {
+    (cardId: string, employeeName = 'كاشير النشاط') => {
       // Rule 1: Owner account is read & analytics only
       if (!customerAuthProfile && authUserProfile?.role === 'owner') {
         notify(OWNER_READONLY_MESSAGE, undefined, 'warning');
@@ -3056,6 +3377,14 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       } else {
         notify(`انضاف ختم جديد لحسابك`, `${nextCount} من ${card.totalStamps} في ${card.merchantName}`, 'success');
       }
+      sendBrowserNotification({
+        key: `stamp-${newTx.id}`,
+        title:
+          nextCount >= card.totalStamps
+            ? `اكتملت بطاقة الأختام في ${card.merchantName}`
+            : `تمت إضافة ختم جديد (${nextCount}/${card.totalStamps})`,
+        body: `${targetCustomer.name} · ${card.title}`,
+      });
       return true;
     },
     [
@@ -3064,6 +3393,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       customerAuthProfile,
       getCustomerRecordForCafe,
       notify,
+      sendBrowserNotification,
       state.stampCards,
     ]
   );
@@ -3234,6 +3564,12 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       }
 
       notify('بالعافية! تم إصدار قسيمتك المجانية', `رمز القسيمة: ${code}`, 'success');
+      sendBrowserNotification({
+        key: `voucher-issue-${code.trim().toUpperCase()}`,
+        title: 'تم إصدار قسيمة مكافأة مجانية',
+        body: `${card.merchantName} · ${newVoucher.title} · الرمز: ${code}`,
+        icon: merchant?.logoUrl,
+      });
       return newVoucher;
     },
     [
@@ -3243,6 +3579,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       getCustomerRecordForCafe,
       notify,
       refreshVouchersForCafe,
+      sendBrowserNotification,
       state.merchants,
       state.stampCards,
       supabaseConnection.status,
@@ -3546,6 +3883,12 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       }
 
       notify('بالعافية! تم استبدال المكافأة بنجاح', `أظهر رمز القسيمة ${code} للكاشير`, 'success');
+      sendBrowserNotification({
+        key: `voucher-issue-${code.trim().toUpperCase()}`,
+        title: 'تم إصدار قسيمة مكافأة جديدة',
+        body: `${newVoucher.merchantName} · ${newVoucher.title} · الرمز: ${code}`,
+        icon: merchant?.logoUrl,
+      });
       return newVoucher;
     },
     [
@@ -3554,6 +3897,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       getCustomerRecordForCafe,
       notify,
       refreshVouchersForCafe,
+      sendBrowserNotification,
       state.merchants,
       state.rewards,
       state.stampCards,
@@ -3775,6 +4119,12 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         `رمز القسيمة للكاشير: ${code}`,
         'success'
       );
+      sendBrowserNotification({
+        key: `voucher-issue-${code.trim().toUpperCase()}`,
+        title: 'تم إصدار قسيمة مكافأة جديدة',
+        body: `${merchant.name} · ${merchant.rewardTitle} · الرمز: ${code}`,
+        icon: merchant.logoUrl,
+      });
       return newVoucher;
     },
     [
@@ -3782,6 +4132,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       getCustomerRecordForCafe,
       notify,
       refreshVouchersForCafe,
+      sendBrowserNotification,
       state.merchants,
       supabaseConnection.status,
     ]
@@ -3908,6 +4259,11 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         }));
 
         notify('تمام! تم التحقق وصرف القسيمة بنجاح', redeemedVoucher.title, 'success');
+        sendBrowserNotification({
+          key: `voucher-redeem-${normalized}`,
+          title: 'تم صرف قسيمة مكافأة',
+          body: `${redeemedVoucher.merchantName} · ${redeemedVoucher.title} (${normalized})`,
+        });
         return {
           ok: true,
           message: `تم صرف المكافأة للزبون: ${redeemedVoucher.title}`,
@@ -3954,6 +4310,11 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         transactions: [newTx, ...prev.transactions],
       }));
       notify('تمام! تم التحقق وصرف القسيمة بنجاح', localFound.title, 'success');
+      sendBrowserNotification({
+        key: `voucher-redeem-${normalized}`,
+        title: 'تم صرف قسيمة مكافأة',
+        body: `${localFound.merchantName} · ${localFound.title} (${normalized})`,
+      });
       return {ok: true, message: `تم صرف المكافأة للزبون: ${localFound.title}`, voucher: redeemedLocal};
     },
     [
@@ -3976,6 +4337,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         ownerPhone: string;
         city: string;
         branches: number;
+        logoUrl?: string | null;
         branchList?: Array<{id?: string; name: string; cashierName?: string; status?: 'نشط' | 'موقوف'}>;
       }
     ): Promise<{ok: boolean; message?: string}> => {
@@ -4046,6 +4408,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
           owner_phone: normalizedPhone,
           city: cleanedCity,
           branches,
+          logo_url: input.logoUrl,
         });
         if (error) {
           console.error('[WAFR DB] Failed to save business details:', {
@@ -4073,11 +4436,22 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
                   ownerPhone: normalizedPhone,
                   city: resolvedCity,
                   branches,
+                  logoUrl:
+                    input.logoUrl !== undefined
+                      ? input.logoUrl?.trim() || undefined
+                      : persisted?.logoUrl ?? m.logoUrl,
                 }
               : m
           ),
         }));
       } else {
+        if (input.logoUrl !== undefined) {
+          if (input.logoUrl && input.logoUrl.trim()) {
+            saveCafeLogoLocal(merchantId, input.logoUrl.trim());
+          } else {
+            removeCafeLogoLocal(merchantId);
+          }
+        }
         setState((prev) => ({
           ...prev,
           merchants: prev.merchants.map((m) =>
@@ -4090,6 +4464,10 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
                   ownerPhone: normalizedPhone,
                   city: cleanedCity,
                   branches,
+                  logoUrl:
+                    input.logoUrl !== undefined
+                      ? input.logoUrl?.trim() || undefined
+                      : m.logoUrl,
                 }
               : m
           ),
@@ -4110,6 +4488,43 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       return {ok: true};
     },
     [authUserProfile?.role, branchesByMerchant, notify, state.merchants, supabaseConnection.status]
+  );
+
+  const updateMerchantLogo = useCallback(
+    async (
+      merchantId: string,
+      logoUrl: string | null
+    ): Promise<{ok: boolean; syncedRemote?: boolean; message?: string}> => {
+      const role = authUserProfile?.role;
+      const allowed =
+        role === 'admin' || (role === 'owner' && authUserProfile?.cafeId === merchantId);
+      if (!allowed) {
+        const message = 'تعديل شعار النشاط متاح لإدارة المنصة أو صاحب النشاط فقط.';
+        notify(message, undefined, 'warning');
+        return {ok: false, message};
+      }
+
+      const cleanedLogo = typeof logoUrl === 'string' && logoUrl.trim() ? logoUrl.trim() : null;
+      setState((prev) => ({
+        ...prev,
+        merchants: prev.merchants.map((m) =>
+          m.id === merchantId ? {...m, logoUrl: cleanedLogo || undefined} : m
+        ),
+      }));
+
+      const res = await updateCafeLogoDb(merchantId, cleanedLogo);
+      if (res.syncedRemote) {
+        notify(cleanedLogo ? 'تم حفظ شعار النشاط التجاري' : 'تم حذف شعار النشاط التجاري', undefined, 'success');
+        return {ok: true, syncedRemote: true};
+      }
+      notify(
+        cleanedLogo ? 'تم حفظ شعار النشاط محلياً' : 'تم حذف شعار النشاط محلياً',
+        res.error,
+        res.error ? 'info' : 'success'
+      );
+      return {ok: true, syncedRemote: false, message: res.error};
+    },
+    [authUserProfile?.cafeId, authUserProfile?.role, notify]
   );
 
   const updateMerchantGpsSettings = useCallback(
@@ -4502,7 +4917,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       const mode: RewardMode = input.rewardMode === 'voucher' ? 'voucher' : 'points';
       const normalizedPoints = normalizePositiveInt(input.pointsCost, 0);
       const normalizedStamps = normalizePositiveInt(input.stampsCost, 0);
-      const normalizedValue = normalizePositiveInt(input.valueIqd, 5000);
+      const rawInputValue = normalizePositiveInt(input.valueIqd, 0);
+      const normalizedValue =
+        rawInputValue > 0
+          ? rawInputValue
+          : mode === 'points' && normalizedPoints > 0
+            ? normalizedPoints * POINT_VALUE_IQD
+            : 0;
       const normalizedBranchId =
         typeof input.branchId === 'string' && input.branchId.trim() ? input.branchId.trim() : null;
 
@@ -4677,7 +5098,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       const mode: RewardMode = input.rewardMode === 'voucher' ? 'voucher' : 'points';
       const normalizedPoints = normalizePositiveInt(input.pointsCost, 0);
       const normalizedStamps = normalizePositiveInt(input.stampsCost, 0);
-      const normalizedValue = normalizePositiveInt(input.valueIqd, 5000);
+      const rawInputValue = normalizePositiveInt(input.valueIqd, 0);
+      const normalizedValue =
+        rawInputValue > 0
+          ? rawInputValue
+          : mode === 'points' && normalizedPoints > 0
+            ? normalizedPoints * POINT_VALUE_IQD
+            : 0;
       const normalizedBranchId =
         input.branchId !== undefined
           ? typeof input.branchId === 'string' && input.branchId.trim()
@@ -5053,6 +5480,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       contactName: string;
       rewardRatePercent: number;
       planId: SubscriptionPlanId;
+      logoUrl?: string | null;
       onPersisted?: (merchant: Merchant, branches: MerchantBranchRecord[]) => void;
     }): {
       ok: boolean;
@@ -5133,9 +5561,13 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         contactName: cleanedContact,
         ownerName: cleanedContact,
         ownerPhone: normalizedPhone,
+        logoUrl: input.logoUrl?.trim() || undefined,
         accentGradient: 'from-[#071022] via-[#122952] to-[#1D63ED]',
         shortCode,
       };
+      if (newMerchant.logoUrl) {
+        saveCafeLogoLocal(tempId, newMerchant.logoUrl);
+      }
 
       const initialBranches = buildBranchRecordsForCafe(
         tempId,
@@ -5165,6 +5597,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
             reward_percentage: clampedRate,
             reward_name: newMerchant.rewardTitle,
             reward_image_url: newMerchant.rewardImageUrl,
+            logo_url: newMerchant.logoUrl || null,
             birthday_reward_enabled: newMerchant.birthdaySettings.enabled,
             birthday_reward_name: newMerchant.birthdaySettings.giftLabel,
             plan_name: selectedPlanId,
@@ -5201,7 +5634,11 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               ownerName: resolvedOwnerName,
               contactName: resolvedOwnerName,
               ownerPhone: persisted.ownerPhone || normalizedPhone,
+              logoUrl: persisted.logoUrl || newMerchant.logoUrl,
             };
+            if (mergedMerchant.logoUrl) {
+              saveCafeLogoLocal(persisted.id, mergedMerchant.logoUrl);
+            }
             setState((prev) => ({
               ...prev,
               merchants: prev.merchants.map((m) => (m.id === tempId ? mergedMerchant : m)),
@@ -5611,17 +6048,26 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       return 'unsupported';
     }
 
+    if (isRunningInIframe() && getBrowserNotificationPermission() !== 'granted') {
+      notify('وضع المعاينة', IFRAME_NOTIFICATIONS_NOTICE, 'info');
+      return getBrowserNotificationPermission();
+    }
+
     try {
       const permission = (await Notification.requestPermission()) as PushPermissionStatus;
       setPushPermission(permission);
       if (permission === 'granted') {
         notify('تم تفعيل إشعارات العروض وأعياد الميلاد ✅', 'ستصلك تنبيهات الهدايا مباشرة عبر المتصفح', 'success');
       } else if (permission === 'denied') {
-        notify(
-          'تم رفض إذن الإشعارات من المتصفح',
-          'لا تقلق! سيظهر لك شريط إشعار داخلي أنيق بديلاً عنها',
-          'warning'
-        );
+        if (isRunningInIframe()) {
+          notify('وضع المعاينة', IFRAME_NOTIFICATIONS_NOTICE, 'info');
+        } else {
+          notify(
+            'تم رفض إذن الإشعارات من المتصفح',
+            'لا تقلق! سيظهر لك شريط إشعار داخلي أنيق بديلاً عنها',
+            'warning'
+          );
+        }
       } else {
         notify('لم يتم تفعيل الإشعارات بعد', 'يمكنك المحاولة مرة أخرى في أي وقت', 'info');
       }
@@ -6098,6 +6544,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         authError,
         clearAuthError,
         signInWithPassword,
+        completeStaffPortalLogin,
         signOut,
         customerAuthProfile,
         customerMembershipsLoading,
@@ -6157,6 +6604,8 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         birthdayFocusRequest,
         clearBirthdayFocusRequest,
         requestPushPermission,
+        sendBrowserNotification,
+        sendTestBrowserNotification,
         triggerBirthdayPushNotification,
         openBirthdayGiftFromPush,
         updateCustomerBirthDate,
@@ -6175,6 +6624,7 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         updateMerchantStatus,
         deleteMerchant,
         updateMerchantDetails,
+        updateMerchantLogo,
         updateMerchantGpsSettings,
         updateMerchantRewardRate,
         updateMerchantRewardTitle,

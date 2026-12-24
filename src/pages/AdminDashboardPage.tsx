@@ -43,6 +43,8 @@ import {AreaTrendChart} from '../components/Charts';
 import {BranchQrPdfModal} from '../components/BranchQrPdfModal';
 import {BusinessAnalyticsModal} from '../components/BusinessAnalyticsModal';
 import {BusinessDetailsModal} from '../components/BusinessDetailsModal';
+import {BusinessLogo} from '../components/BusinessLogo';
+import {BusinessLogoPicker} from '../components/BusinessLogoPicker';
 import {QrMismatchAlertsPanel} from '../components/QrMismatchAlertsPanel';
 import {
   clearSavedBaseQrUrl,
@@ -197,6 +199,7 @@ export function AdminDashboardPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [newRatePercent, setNewRatePercent] = useState('10');
   const [newPlanId, setNewPlanId] = useState<SubscriptionPlanId>('free_trial');
+  const [newLogoUrl, setNewLogoUrl] = useState<string | null>(null);
 
   const getBranchRecordsForMerchant = (merchantId: string) =>
     branchesByMerchant[merchantId] || readCafeBranchesLocal(merchantId);
@@ -310,6 +313,7 @@ export function AdminDashboardPage() {
       contactName: newContact,
       rewardRatePercent: Number(newRatePercent) || 10,
       planId: newPlanId,
+      logoUrl: newLogoUrl,
       onPersisted: (persistedMerchant, persistedBranches) => {
         setCreationSuccess((curr) =>
           curr && curr.merchant.name === persistedMerchant.name
@@ -340,6 +344,7 @@ export function AdminDashboardPage() {
     setNewBranchNames(['الفرع الرئيسي']);
     setNewRatePercent('10');
     setNewPlanId('free_trial');
+    setNewLogoUrl(null);
     setFormError(null);
     setAddModalOpen(false);
     if (res.createdMerchant && res.createdBranches) {
@@ -817,21 +822,32 @@ export function AdminDashboardPage() {
                       }`}
                     >
                       <td className="py-3.5 pl-3 align-top">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setDetailsMerchantId(m.id);
-                          }}
-                          title="عرض تفاصيل النشاط التجاري"
-                          className="font-semibold text-[#071022] hover:text-[#1D63ED] hover:underline underline-offset-4 text-right transition-colors cursor-pointer"
-                        >
-                          {m.name}
-                        </button>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          {m.ownerName?.trim() || m.contactName || 'إدارة النشاط التجاري'} ·{' '}
-                          {actualCustomersCount.toLocaleString('en-US')} زبون
-                        </p>
+                        <div className="flex items-start gap-3">
+                          <BusinessLogo
+                            src={m.logoUrl}
+                            alt={m.name}
+                            sizeClass="w-10 h-10"
+                            roundedClass="rounded-xl"
+                            iconClass="w-4.5 h-4.5"
+                          />
+                          <div className="min-w-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDetailsMerchantId(m.id);
+                              }}
+                              title="عرض تفاصيل النشاط التجاري"
+                              className="font-semibold text-[#071022] hover:text-[#1D63ED] hover:underline underline-offset-4 text-right transition-colors cursor-pointer"
+                            >
+                              {m.name}
+                            </button>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              {m.ownerName?.trim() || m.contactName || 'إدارة النشاط التجاري'} ·{' '}
+                              {actualCustomersCount.toLocaleString('en-US')} زبون
+                            </p>
+                          </div>
+                        </div>
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
@@ -1215,6 +1231,11 @@ export function AdminDashboardPage() {
                   {formError}
                 </div>
               )}
+              <BusinessLogoPicker
+                value={newLogoUrl}
+                businessName={newName || 'نشاط تجاري جديد'}
+                onChange={setNewLogoUrl}
+              />
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1.5">
                   اسم النشاط التجاري

@@ -13,7 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import {useWafr} from '../context/WafrContext';
-import {VOUCHER_TARGET_POINTS, getPresetImageForRewardTitle} from '../data/demoData';
+import {
+  POINT_VALUE_IQD,
+  VOUCHER_TARGET_POINTS,
+  getPresetImageForRewardTitle,
+} from '../data/demoData';
 import {
   getUnifiedCafeRewards,
   normalizeArabicDigits,
@@ -80,7 +84,7 @@ export function MerchantRewardsCatalogSection({
   const [pointsCost, setPointsCost] = useState('50');
   const [voucherLabel, setVoucherLabel] = useState('');
   const [stampsCost, setStampsCost] = useState('');
-  const [valueIqd, setValueIqd] = useState('5000');
+  const [valueIqd, setValueIqd] = useState('');
   const [isActive, setIsActive] = useState(true);
   const [imageUrl, setImageUrl] = useState('');
   const [imageIsCustom, setImageIsCustom] = useState(false);
@@ -109,7 +113,7 @@ export function MerchantRewardsCatalogSection({
     setPointsCost('50');
     setVoucherLabel('');
     setStampsCost('');
-    setValueIqd('5000');
+    setValueIqd('');
     setIsActive(true);
     setImageUrl('');
     setImageIsCustom(false);
@@ -134,7 +138,7 @@ export function MerchantRewardsCatalogSection({
     setPointsCost(String(reward.pointsCost || 50));
     setVoucherLabel(reward.voucherLabel || '');
     setStampsCost(reward.stampsCost ? String(reward.stampsCost) : '');
-    setValueIqd(String(reward.valueIqd || 5000));
+    setValueIqd(reward.valueIqd > 0 ? String(reward.valueIqd) : '');
     setIsActive(reward.isActive !== false);
     setImageUrl(reward.imageUrl || '');
     setImageIsCustom(Boolean(reward.imageUrl && reward.imageUrl.startsWith('http')));
@@ -156,7 +160,7 @@ export function MerchantRewardsCatalogSection({
 
     const parsedPoints = normalizePositiveInt(pointsCost, 0);
     const parsedStamps = stampsCost.trim() ? normalizePositiveInt(stampsCost, 0) : undefined;
-    const parsedValue = normalizePositiveInt(valueIqd, 5000);
+    const parsedValue = valueIqd.trim() ? normalizePositiveInt(valueIqd, 0) : 0;
     const cleanedVoucherLabel = voucherLabel.trim();
 
     if (rewardMode === 'points' && parsedPoints < 1) {
@@ -186,7 +190,12 @@ export function MerchantRewardsCatalogSection({
       pointsCost: rewardMode === 'points' ? parsedPoints : 0,
       stampsCost: rewardMode === 'voucher' ? parsedStamps : undefined,
       voucherLabel: resolvedVoucherLabel,
-      valueIqd: Math.max(500, parsedValue),
+      valueIqd:
+        parsedValue > 0
+          ? parsedValue
+          : rewardMode === 'points'
+            ? parsedPoints * POINT_VALUE_IQD
+            : 0,
       isActive,
       isPrimary: rewardRole === 'primary',
       imageUrl: imageUrl.trim() || undefined,
@@ -363,7 +372,10 @@ export function MerchantRewardsCatalogSection({
                       {reward.branchId
                         ? `الفرع: ${branchNameById.get(reward.branchId) || 'فرع محدد'}`
                         : 'جميع الفروع'}{' '}
-                      · القيمة التقديرية: {reward.valueIqd.toLocaleString('en-US')} د.ع
+                      ·{' '}
+                      {reward.valueIqd > 0
+                        ? `قيمة الخصم: ${reward.valueIqd.toLocaleString('en-US')} د.ع`
+                        : 'قيمة الخصم: غير محددة'}
                     </p>
                   </div>
                 </div>
@@ -663,15 +675,21 @@ export function MerchantRewardsCatalogSection({
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-600 mb-1">
-                      القيمة التقديرية (د.ع)
+                      قيمة الخصم (د.ع) — اختياري
                     </label>
                     <input
                       type="text"
                       inputMode="numeric"
                       value={valueIqd}
                       onChange={(e) => setValueIqd(normalizeArabicDigits(e.target.value))}
+                      placeholder={String(
+                        (normalizePositiveInt(pointsCost, 0) || 50) * POINT_VALUE_IQD
+                      )}
                       className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-xs tabular-nums text-[#071022]"
                     />
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      تُحسب تلقائياً: كل نقطة = {POINT_VALUE_IQD} د.ع إذا تُرك فارغاً
+                    </p>
                   </div>
                 </div>
               ) : (
@@ -725,15 +743,19 @@ export function MerchantRewardsCatalogSection({
                   </div>
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-slate-600 mb-1">
-                      القيمة التقديرية (د.ع)
+                      قيمة الخصم (د.ع) — اختياري
                     </label>
                     <input
                       type="text"
                       inputMode="numeric"
                       value={valueIqd}
                       onChange={(e) => setValueIqd(normalizeArabicDigits(e.target.value))}
+                      placeholder="مثال: 5000 (اختياري)"
                       className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-white text-xs tabular-nums text-[#071022]"
                     />
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      تُعرض مباشرة للكاشير عند صرف قسيمة المكافأة المجانية
+                    </p>
                   </div>
                 </div>
               )}

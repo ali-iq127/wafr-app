@@ -24,6 +24,46 @@ export interface AuthUserProfile {
   email?: string | null;
   branchName?: string | null;
   boundDeviceId?: string | null;
+  authSource?: 'supabase_auth' | 'cafe_staff_pin';
+}
+
+export type StaffRole = 'cashier' | 'employee' | 'manager' | 'owner';
+
+export interface StaffPermissions {
+  can_award_points: boolean;
+  can_redeem_vouchers: boolean;
+  can_view_logs: boolean;
+  can_manage_rewards: boolean;
+  can_manage_staff: boolean;
+}
+
+export interface CafeStaffMember {
+  id: string;
+  cafeId: string;
+  userId?: string | null;
+  fullName: string;
+  contact: string;
+  phone?: string | null;
+  email?: string | null;
+  pinCode?: string | null;
+  role: StaffRole;
+  isActive: boolean;
+  permissions: StaffPermissions;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface ActiveStaffSession {
+  staffId: string;
+  cafeId: string;
+  cafeName?: string;
+  userId?: string | null;
+  fullName: string;
+  contact: string;
+  role: StaffRole;
+  permissions: StaffPermissions;
+  authMethod: 'contact' | 'supabase_auth';
+  loggedInAt: string;
 }
 
 export interface QrMismatchAlert {
@@ -118,6 +158,7 @@ export interface Merchant {
   contactName: string;
   ownerName?: string;
   ownerPhone?: string;
+  logoUrl?: string;
   imageUrl?: string;
   accentGradient: string;
   shortCode: string;

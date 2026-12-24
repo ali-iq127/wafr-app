@@ -17,6 +17,7 @@ import {
   ASSETS,
   DEFAULT_BIRTHDAY_SETTINGS,
   IRAQI_GOVERNORATES,
+  POINT_VALUE_IQD,
   getPresetImageForRewardTitle,
 } from '../data/demoData';
 import {
@@ -28,6 +29,11 @@ import {
   SupabaseConnectionState,
   nowTimeShort,
 } from './supabase';
+import {
+  readCafeLogoLocal,
+  removeCafeLogoLocal,
+  saveCafeLogoLocal,
+} from './businessLogo';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CUSTOMER_ALIAS_DOMAIN = 'customer.wafr.iq';
@@ -301,6 +307,7 @@ export interface DbCafeRow {
   reward_percentage?: number | null;
   reward_name?: string | null;
   reward_image_url?: string | null;
+  logo_url?: string | null;
   birthday_reward_enabled?: boolean | null;
   birthday_reward_name?: string | null;
   birthday_message?: string | null;
@@ -465,6 +472,10 @@ export function mapDbCafeToMerchant(row: DbCafeRow): Merchant {
     rewardRatePercent: rate,
     pointsPer1000Iqd: rate,
     rewardTitle,
+    logoUrl:
+      (typeof row.logo_url === 'string' && row.logo_url.trim()
+        ? row.logo_url.trim()
+        : readCafeLogoLocal(String(row.id))) || undefined,
     rewardImageUrl:
       typeof row.reward_image_url === 'string'
         ? row.reward_image_url
@@ -2056,7 +2067,13 @@ export function normalizeRewardItem(
       : getPresetImageForRewardTitle(title) || undefined;
   const rawStock = normalizePositiveInt(row.stockLeft ?? row.stock_left ?? row.stock, 99);
   const rawValidDays = normalizePositiveInt(row.validDays ?? row.valid_days, 30);
-  const rawValueIqd = normalizePositiveInt(row.valueIqd ?? row.value_iqd ?? row.value, 5000);
+  const explicitValueIqd = normalizePositiveInt(row.valueIqd ?? row.value_iqd ?? row.value, 0);
+  const rawValueIqd =
+    explicitValueIqd > 0
+      ? explicitValueIqd
+      : mode === 'points' && rawPoints > 0
+        ? rawPoints * POINT_VALUE_IQD
+        : 0;
   const rawDesc = String(row.description ?? row.desc ?? '').trim();
 
   const rawIsPrimary = row.isPrimary ?? row.is_primary;
@@ -2108,7 +2125,12 @@ export function mapDbRewardToItem(
       category: normalizeRewardCategory(row.category),
       rewardMode: normalizeRewardMode(row.reward_mode || row.reward_type),
       pointsCost: normalizePositiveInt(row.points_cost, 0),
-      valueIqd: normalizePositiveInt(row.value_iqd, 5000),
+      valueIqd: normalizePositiveInt(
+        row.value_iqd,
+        normalizeRewardMode(row.reward_mode || row.reward_type) === 'points'
+          ? normalizePositiveInt(row.points_cost, 0) * POINT_VALUE_IQD
+          : 0
+      ),
       stockLeft: normalizePositiveInt(row.stock_left, 99),
       validDays: normalizePositiveInt(row.valid_days, 30),
       isActive: normalizeBooleanDefaultTrue(row.is_active),
@@ -3149,6 +3171,7 @@ export async function insertCafeRow(
     reward_percentage: number;
     reward_name: string;
     reward_image_url?: string;
+    logo_url?: string | null;
     birthday_reward_enabled: boolean;
     birthday_reward_name: string;
     plan_name?: string;
@@ -3185,6 +3208,14 @@ export async function insertCafeRow(
       birthday_reward_enabled: payload.birthday_reward_enabled,
       birthday_reward_name: payload.birthday_reward_name,
     };
+
+    const cleanedLogoUrl =
+      typeof payload.logo_url === 'string' && payload.logo_url.trim()
+        ? payload.logo_url.trim()
+        : '';
+    if (cleanedLogoUrl && isCafeColumnAllowed('logo_url')) {
+      insertPayload.logo_url = cleanedLogoUrl;
+    }
 
     if (cleanedCity) {
       const targetGovCol = CAFE_GOVERNORATE_COLUMNS.find((col) => isCafeColumnAllowed(col));
@@ -3249,6 +3280,13 @@ export async function insertCafeRow(
               {cafeId: insertedRow.id}
             );
             saveOwnerNameLocalCache(insertedRow.id, cleanedOwnerName);
+          }
+        }
+        if (cleanedLogoUrl) {
+          const persistedLogo =
+            typeof insertedRow.logo_url === 'string' && insertedRow.logo_url.trim();
+          if (!persistedLogo) {
+            saveCafeLogoLocal(insertedRow.id, cleanedLogoUrl);
           }
         }
         return {data: insertedRow, error: null};
@@ -3455,6 +3493,56 @@ function formatCafeUpdateErrorForAdmin(error: {
   return `تعذر حفظ التعديلات: ${msg || 'خطأ غير معروف'}${code ? ` (رمز: ${code})` : ''}`;
 }
 
+export async function updateCafeLogoDb(
+  cafeId: string,
+  logoUrl: string | null
+): Promise<{ok: boolean; syncedRemote: boolean; error?: string}> {
+  const cleaned = typeof logoUrl === 'string' && logoUrl.trim() ? logoUrl.trim() : null;
+  if (cleaned) {
+    saveCafeLogoLocal(cafeId, cleaned);
+  } else {
+    removeCafeLogoLocal(cafeId);
+  }
+
+  if (!isValidUuid(cafeId)) {
+    return {ok: true, syncedRemote: false};
+  }
+
+  try {
+    const res = await supabase
+      .from('cafes')
+      .update({logo_url: cleaned})
+      .eq('id', cafeId)
+      .select('id, logo_url')
+      .maybeSingle();
+
+    if (res.error) {
+      const missingCol = extractMissingSchemaColumn(res.error);
+      if (missingCol === 'logo_url') {
+        missingCafeColumns.add('logo_url');
+        cafesColumnsCache?.delete('logo_url');
+        return {
+          ok: true,
+          syncedRemote: false,
+          error: 'عمود logo_url غير موجود بعد في جدول cafes؛ تم حفظ الشعار محلياً.',
+        };
+      }
+      return {
+        ok: true,
+        syncedRemote: false,
+        error: res.error.message || 'تعذر حفظ رابط الشعار في الخادم؛ تم الحفظ محلياً.',
+      };
+    }
+    return {ok: true, syncedRemote: true};
+  } catch {
+    return {
+      ok: true,
+      syncedRemote: false,
+      error: 'تعذر الاتصال بالخادم حالياً؛ تم حفظ الشعار محلياً.',
+    };
+  }
+}
+
 export async function updateCafeDetailsDb(
   cafeId: string,
   fields: {
@@ -3463,6 +3551,7 @@ export async function updateCafeDetailsDb(
     owner_phone: string;
     city: string;
     branches: number;
+    logo_url?: string | null;
   }
 ): Promise<{
   data: DbCafeRow | null;
@@ -3548,7 +3637,23 @@ export async function updateCafeDetailsDb(
     updatePayload.branches = Math.max(1, Math.floor(fields.branches));
   }
 
-  if (Object.keys(updatePayload).length === 0) {
+  const updatePayloadAny: Record<string, string | number | null> = {...updatePayload};
+  if (fields.logo_url !== undefined) {
+    const cleanedLogo =
+      typeof fields.logo_url === 'string' && fields.logo_url.trim()
+        ? fields.logo_url.trim()
+        : null;
+    if (hasCol('logo_url')) {
+      updatePayloadAny.logo_url = cleanedLogo;
+    }
+    if (cleanedLogo) {
+      saveCafeLogoLocal(cafeId, cleanedLogo);
+    } else {
+      removeCafeLogoLocal(cafeId);
+    }
+  }
+
+  if (Object.keys(updatePayloadAny).length === 0) {
     const err = {
       code: 'PGRST204',
       message: 'No matching updatable columns found on cafes table',
@@ -3566,7 +3671,7 @@ export async function updateCafeDetailsDb(
 
   const res = await supabase
     .from('cafes')
-    .update(updatePayload)
+    .update(updatePayloadAny)
     .eq('id', cafeId)
     .select('*')
     .maybeSingle();
