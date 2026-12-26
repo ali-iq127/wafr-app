@@ -13,7 +13,11 @@ import {
 } from 'lucide-react';
 import {BrandMark} from './BrandMark';
 import {useWafr} from '../context/WafrContext';
-import {MatchedStaffCafeOption, STAFF_ROLE_LABELS} from '../lib/cafeStaff';
+import {
+  MatchedStaffCafeOption,
+  STAFF_ROLE_LABELS,
+  normalizeStaffLoginInputs,
+} from '../lib/cafeStaff';
 import {normalizePasswordDigits} from '../lib/supabaseDb';
 
 interface PortalLoginViewProps {
@@ -43,19 +47,23 @@ export function PortalLoginView({onBack}: PortalLoginViewProps) {
     setLocalError(null);
     clearAuthError();
 
-    const cleanedIdentifier = identifier.trim();
-    if (!cleanedIdentifier) {
+    const {cleanEmailOrContact, cleanPin, isEmail} = normalizeStaffLoginInputs(
+      identifier,
+      password
+    );
+    if (!cleanEmailOrContact) {
       setLocalError('يرجى إدخال البريد الإلكتروني أو رقم الهاتف.');
       return;
     }
-    if (!password) {
+    const passwordToSubmit = isEmail ? normalizePasswordDigits(password) : cleanPin;
+    if (!passwordToSubmit.trim()) {
       setLocalError('يرجى إدخال كلمة المرور أو رمز PIN.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const res = await signInWithPassword(cleanedIdentifier, password);
+      const res = await signInWithPassword(cleanEmailOrContact, passwordToSubmit);
       if (res.staffMatches && res.staffMatches.length > 1) {
         setStaffMatches(res.staffMatches);
         setLocalError(null);

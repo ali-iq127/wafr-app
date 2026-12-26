@@ -136,6 +136,7 @@ import {
   authenticateStaffAcrossBusinessesDb,
   buildStaffSessionFromMember,
   clearActiveStaffSession,
+  normalizeStaffLoginInputs,
   readLastActiveStaffSession,
   saveActiveStaffSession,
 } from '../lib/cafeStaff';
@@ -1302,17 +1303,20 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
       staffMatches?: MatchedStaffCafeOption[];
     }> => {
       setAuthError(null);
-      const cleanedIdentifier = identifier.trim();
+      const normalized = normalizeStaffLoginInputs(identifier, password);
+      const cleanedIdentifier = normalized.cleanEmailOrContact;
       const cleanedPassword = normalizePasswordDigits(password);
-      const isEmail = cleanedIdentifier.includes('@');
-      const isNumericPin = /^\d+$/.test(cleanedPassword.trim());
+      const pinInput = normalized.cleanPin;
+      const isEmail = normalized.isEmail;
+      const isNumericPin = /^\d+$/.test(pinInput);
 
       try {
-        // 1) For email inputs, verify standard Admin / Owner / Supabase Auth accounts first
-        let authFallbackEligible = !isEmail;
-        if (isEmail) {
+        // 1) For email inputs (unless clearly a short numeric PIN), try Supabase Auth first
+        let authFallbackEligible = !isEmail || isNumericPin;
+        let nonCredentialAuthError: string | null = null;
+        if (isEmail && !(isNumericPin && pinInput.length < 6)) {
           const {data, error} = await supabase.auth.signInWithPassword({
-            email: cleanedIdentifier.toLowerCase(),
+            email: normalized.cleanEmail,
             password: cleanedPassword,
           });
           if (!error && data.user) {
@@ -1416,29 +1420,20 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
             error?.code === 'invalid_credentials' ||
             error?.code === 'email_not_confirmed' ||
             /invalid login credentials|email not confirmed/i.test(error?.message || '');
-          if (!isExpectedCredentialError) {
+          if (!isExpectedCredentialError && error) {
             console.error('[WAFR Auth] signInWithPassword failed:', {
               code: error?.code,
               message: error?.message,
               status: error?.status,
             });
-            const message = mapAuthErrorMessage(error?.message);
-            setAuthError(message);
-            return {ok: false, message};
+            nonCredentialAuthError = mapAuthErrorMessage(error?.message);
           }
 
           authFallbackEligible = true;
         }
 
-        // 2) Fallback: check public.cafe_staff (email or phone + PIN)
-        if (authFallbackEligible && (!isEmail || isNumericPin)) {
-          const pinInput = cleanedPassword.trim();
-          if (!isNumericPin && !isEmail) {
-            const message = 'رمز PIN للموظف يجب أن يتكون من أرقام فقط (مثال: 4 أرقام).';
-            setAuthError(message);
-            return {ok: false, message};
-          }
-
+        // 2) Fallback: check public.cafe_staff (email/contact/phone + pin/pin_code)
+        if (authFallbackEligible) {
           const staffRes = await authenticateStaffAcrossBusinessesDb({
             identifier: cleanedIdentifier,
             pinCode: pinInput,
@@ -1464,6 +1459,8 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
 
           if (
             !isEmail ||
+            isNumericPin ||
+            staffRes.reason === 'rls_denied' ||
             staffRes.reason === 'inactive' ||
             staffRes.reason === 'invalid_pin' ||
             staffRes.reason === 'pin_not_set'
@@ -1473,6 +1470,11 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
               'تعذر تسجيل الدخول. يرجى التحقق من البريد الإلكتروني أو رقم الهاتف ورمز PIN.';
             setAuthError(message);
             return {ok: false, message};
+          }
+
+          if (nonCredentialAuthError) {
+            setAuthError(nonCredentialAuthError);
+            return {ok: false, message: nonCredentialAuthError};
           }
         }
 

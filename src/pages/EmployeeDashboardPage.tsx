@@ -184,6 +184,9 @@ export function EmployeeDashboardPage() {
           m.cafeId.trim().toLowerCase() === targetCafeId.trim().toLowerCase()
       );
       if (!latest) {
+        if (res.source !== 'supabase' || res.errorCode) {
+          return current;
+        }
         clearActiveStaffSession(targetCafeId);
         setLoginNotice(
           `تم إنهاء جلسة «${current.fullName}» لأن حساب الموظف لم يعد مسجّلاً في هذا النشاط التجاري.`

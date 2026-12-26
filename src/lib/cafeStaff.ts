@@ -352,18 +352,29 @@ interface DbCafeStaffRow {
   contact?: string | null;
   phone?: string | null;
   email?: string | null;
-  pin_code?: string | null;
+  pin?: string | number | null;
+  pin_code?: string | number | null;
   role?: string | null;
-  is_active?: boolean | null;
+  is_active?: boolean | string | number | null;
   permissions?: Partial<StaffPermissions> | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
 
-function normalizePin(raw?: string | null): string | null {
-  if (!raw) return null;
-  const cleaned = normalizeArabicDigits(String(raw)).replace(/\D/g, '').trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 8) : null;
+function normalizePin(raw?: string | number | null): string | null {
+  if (raw === null || raw === undefined) return null;
+  const cleaned = normalizeArabicDigits(String(raw)).replace(/\s+/g, '');
+  if (!cleaned) return null;
+  return cleaned;
+}
+
+function isStaffRowActive(raw: DbCafeStaffRow['is_active']): boolean {
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  const val = String(raw).trim().toLowerCase();
+  if (val === 'false' || val === '0' || val === 'no' || val === 'inactive') return false;
+  return true;
 }
 
 export function getStaffDisplayContact(
@@ -396,7 +407,7 @@ function mapDbStaffRow(row: DbCafeStaffRow, fallbackCafeId: string): CafeStaffMe
         ? rawContact
         : null;
   const contact = String(email || phone || (rawContact !== '—' ? rawContact : '')).trim();
-  const pinCode = normalizePin(row.pin_code);
+  const pinCode = normalizePin(row.pin_code) ?? normalizePin(row.pin);
   return {
     id: String(row.id),
     cafeId: String(row.cafe_id || fallbackCafeId).trim(),
@@ -407,7 +418,7 @@ function mapDbStaffRow(row: DbCafeStaffRow, fallbackCafeId: string): CafeStaffMe
     email,
     pinCode,
     role,
-    isActive: row.is_active !== false,
+    isActive: isStaffRowActive(row.is_active),
     permissions: normalizePermissionsForRole(role, row.permissions),
     createdAt: String(row.created_at || new Date().toISOString()),
     updatedAt: row.updated_at ? String(row.updated_at) : undefined,
@@ -1135,20 +1146,47 @@ export function clearActiveStaffSession(cafeId?: string | null): void {
 }
 
 export function staffIdentifierMatches(member: CafeStaffMember, rawIdentifier: string): boolean {
-  const cleaned = normalizeArabicDigits(rawIdentifier).trim();
-  if (!cleaned) return false;
-  const lower = cleaned.toLowerCase();
+  const normalized = normalizeArabicDigits(rawIdentifier || '');
+  const cleanedTrimmed = normalized.trim();
+  if (!cleanedTrimmed) return false;
+  const isEmail = cleanedTrimmed.includes('@');
+  const lower = cleanedTrimmed.toLowerCase();
+  const compact = normalized.replace(/\s+/g, '').toLowerCase();
 
-  if (member.email && member.email.trim().toLowerCase() === lower) return true;
-  if (member.contact && member.contact.trim().toLowerCase() === lower) return true;
-  if (member.phone && phonesMatchIraq(member.phone, cleaned)) return true;
-  if (member.contact && !member.contact.includes('@') && phonesMatchIraq(member.contact, cleaned)) {
+  const memberEmail = member.email ? normalizeArabicDigits(member.email).trim().toLowerCase() : '';
+  const memberContactRaw = member.contact ? normalizeArabicDigits(member.contact) : '';
+  const memberContactLower = memberContactRaw.trim().toLowerCase();
+  const memberContactCompact = memberContactRaw.replace(/\s+/g, '').toLowerCase();
+  const memberPhoneRaw = member.phone ? normalizeArabicDigits(member.phone) : '';
+  const memberPhoneCompact = memberPhoneRaw.replace(/\s+/g, '').toLowerCase();
+
+  if (isEmail) {
+    if (memberEmail && memberEmail === lower) return true;
+    if (memberContactLower && memberContactLower === lower) return true;
+    return false;
+  }
+
+  if (memberEmail && memberEmail === compact) return true;
+  if (memberContactCompact && memberContactCompact === compact) return true;
+  if (memberPhoneCompact && memberPhoneCompact === compact) return true;
+  if (memberPhoneRaw && phonesMatchIraq(memberPhoneRaw.replace(/\s+/g, ''), compact)) return true;
+  if (
+    memberContactRaw &&
+    !memberContactRaw.includes('@') &&
+    phonesMatchIraq(memberContactRaw.replace(/\s+/g, ''), compact)
+  ) {
     return true;
   }
-  const digitsOnly = cleaned.replace(/\D/g, '');
+  const digitsOnly = compact.replace(/\D/g, '');
   if (digitsOnly.length >= 7) {
-    const contactDigits = String(member.phone || member.contact || '').replace(/\D/g, '');
-    if (contactDigits && (contactDigits === digitsOnly || contactDigits.endsWith(digitsOnly.slice(-9)))) {
+    const contactDigits = (memberPhoneCompact || memberContactCompact).replace(/\D/g, '');
+    if (
+      contactDigits &&
+      (contactDigits === digitsOnly ||
+        (contactDigits.length >= 9 &&
+          digitsOnly.length >= 9 &&
+          contactDigits.slice(-9) === digitsOnly.slice(-9)))
+    ) {
       return true;
     }
   }
@@ -1194,6 +1232,7 @@ export interface StaffLoginResult {
     | 'not_found'
     | 'inactive'
     | 'invalid_pin'
+    | 'rls_denied'
     | 'wrong_cafe'
     | 'multiple_matches';
   message?: string;
@@ -1262,8 +1301,9 @@ export async function authenticateStaffAcrossBusinessesDb(input: {
   knownCafes: Array<{id: string; name: string; city?: string}>;
   scopedCafeId?: string | null;
 }): Promise<StaffLoginResult> {
-  const identifier = input.identifier.trim();
-  const pinInput = normalizePin(input.pinCode);
+  const normalizedInputs = normalizeStaffLoginInputs(input.identifier, input.pinCode);
+  const identifier = normalizedInputs.cleanEmailOrContact;
+  const pinInput = normalizePin(normalizedInputs.cleanPin);
 
   if (!identifier) {
     return {
@@ -1286,9 +1326,22 @@ export async function authenticateStaffAcrossBusinessesDb(input: {
     cafeMap.set(c.id.trim().toLowerCase(), c);
   });
 
+  const hydrateDbRows = (rows: DbCafeStaffRow[]): CafeStaffMember[] =>
+    rows.map((row) => {
+      const member = mapDbStaffRow(row, String(row.cafe_id || ''));
+      if (!member.pinCode && member.cafeId) {
+        const pinMap = readStaffPinMap(member.cafeId);
+        const fallbackPin = normalizePin(pinMap[member.id]);
+        if (fallbackPin) return {...member, pinCode: fallbackPin};
+      }
+      return member;
+    });
+
   let candidates: CafeStaffMember[] = [];
   let source: FetchCafeStaffResult['source'] = 'local_fallback';
   let warning: string | undefined;
+  let rlsError: {code?: string; message?: string} | null = null;
+  let dbRows: CafeStaffMember[] = [];
 
   if (input.scopedCafeId) {
     const fetched = await fetchCafeStaffDb(input.scopedCafeId);
@@ -1297,9 +1350,11 @@ export async function authenticateStaffAcrossBusinessesDb(input: {
     );
     source = fetched.source;
     warning = fetched.warning;
+    if (fetched.errorCode === '42501') {
+      rlsError = {code: '42501', message: fetched.warning};
+    }
   } else {
     const localAll = readAllLocalStaffRecords(input.knownCafes.map((c) => c.id));
-    let dbRows: CafeStaffMember[] = [];
 
     if (cafeStaffTableAvailable !== false) {
       const res = await supabase
@@ -1310,39 +1365,68 @@ export async function authenticateStaffAcrossBusinessesDb(input: {
       if (!res.error && Array.isArray(res.data)) {
         cafeStaffTableAvailable = true;
         source = 'supabase';
-        dbRows = (res.data as DbCafeStaffRow[]).map((row) => {
-          const member = mapDbStaffRow(row, String(row.cafe_id || ''));
-          if (!member.pinCode && member.cafeId) {
-            const pinMap = readStaffPinMap(member.cafeId);
-            const fallbackPin = normalizePin(pinMap[member.id]);
-            if (fallbackPin) return {...member, pinCode: fallbackPin};
-          }
-          return member;
-        });
+        dbRows = hydrateDbRows(res.data as DbCafeStaffRow[]);
       } else if (res.error) {
         if (isMissingTableError(res.error)) {
           cafeStaffTableAvailable = false;
           warning = `جدول public.cafe_staff غير موجود بعد في Supabase (${res.error.code || 'PGRST205'}). يتم التحقق من البيانات المحلية.`;
         } else if (isPermissionError(res.error)) {
-          warning =
-            'تعذر الوصول المباشر لجدول public.cafe_staff بسبب صلاحيات RLS (42501).';
+          rlsError = res.error;
+          warning = formatStaffAuthErrorMessage(res.error);
         } else if (isMissingColumnError(res.error)) {
           const fallbackRes = await supabase.from('cafe_staff').select('*');
           if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
             cafeStaffTableAvailable = true;
             source = 'supabase';
-            dbRows = (fallbackRes.data as DbCafeStaffRow[]).map((row) => {
-              const member = mapDbStaffRow(row, String(row.cafe_id || ''));
-              if (!member.pinCode && member.cafeId) {
-                const pinMap = readStaffPinMap(member.cafeId);
-                const fallbackPin = normalizePin(pinMap[member.id]);
-                if (fallbackPin) return {...member, pinCode: fallbackPin};
-              }
-              return member;
-            });
+            dbRows = hydrateDbRows(fallbackRes.data as DbCafeStaffRow[]);
+          } else if (fallbackRes.error && isPermissionError(fallbackRes.error)) {
+            rlsError = fallbackRes.error;
+            warning = formatStaffAuthErrorMessage(fallbackRes.error);
           } else {
             warning = `نقص عمود في جدول public.cafe_staff (${res.error.code}): ${res.error.message}`;
           }
+        }
+      }
+
+      // Targeted parameterized lookup across email / contact / phone if initial query returned no rows
+      if (cafeStaffTableAvailable !== false && !rlsError && dbRows.length === 0) {
+        const lookupCols: Array<{column: 'email' | 'contact' | 'phone'; value: string}> =
+          normalizedInputs.isEmail
+            ? [
+                {column: 'email', value: normalizedInputs.cleanEmail},
+                {column: 'contact', value: normalizedInputs.cleanEmail},
+              ]
+            : [
+                {column: 'phone', value: normalizedInputs.cleanPhone},
+                {column: 'contact', value: normalizedInputs.cleanPhone},
+              ];
+
+        const targetedRows: DbCafeStaffRow[] = [];
+        const seenRowIds = new Set<string>();
+        for (const target of lookupCols) {
+          if (!target.value) continue;
+          const q = await supabase
+            .from('cafe_staff')
+            .select('*')
+            .eq(target.column, target.value);
+          if (!q.error && Array.isArray(q.data)) {
+            cafeStaffTableAvailable = true;
+            source = 'supabase';
+            (q.data as DbCafeStaffRow[]).forEach((row) => {
+              const rowKey = `${String(row.cafe_id || '')}:${String(row.id || '')}`;
+              if (!seenRowIds.has(rowKey)) {
+                seenRowIds.add(rowKey);
+                targetedRows.push(row);
+              }
+            });
+          } else if (q.error && isPermissionError(q.error)) {
+            rlsError = q.error;
+            warning = formatStaffAuthErrorMessage(q.error);
+            break;
+          }
+        }
+        if (targetedRows.length > 0) {
+          dbRows = hydrateDbRows(targetedRows);
         }
       }
     }
@@ -1362,11 +1446,22 @@ export async function authenticateStaffAcrossBusinessesDb(input: {
   const matchedByIdentifier = candidates.filter((m) => staffIdentifierMatches(m, identifier));
 
   if (matchedByIdentifier.length === 0) {
+    if (rlsError) {
+      return {
+        ok: false,
+        reason: 'rls_denied',
+        message: `${formatStaffAuthErrorMessage(rlsError)}${rlsError.code ? ` (${rlsError.code})` : ''}`,
+        source,
+        warning,
+      };
+    }
     return {
       ok: false,
       reason: 'not_found',
       message:
-        'لم يتم العثور على موظف مسجّل بهذا الرقم أو البريد الإلكتروني. تحقق من البيانات أو تواصل مع مدير نشاطك التجاري.',
+        source === 'supabase' || cafeStaffTableAvailable === false
+          ? 'لم يتم العثور على موظف مسجّل بهذا البريد الإلكتروني أو رقم الهاتف. تحقق من البيانات أو تواصل مع مدير نشاطك التجاري.'
+          : 'لم يتم العثور على موظف مسجّل بهذا البريد الإلكتروني أو رقم الهاتف. تحقق من البيانات أو من سياسات القراءة (RLS) على جدول public.cafe_staff.',
       source,
       warning,
     };
@@ -1384,9 +1479,9 @@ export async function authenticateStaffAcrossBusinessesDb(input: {
     };
   }
 
-  // Enforce mandatory PIN matching
+  // Enforce mandatory PIN matching (normalized against both pin and pin_code columns)
   const verifiedMatches = activeMatches.filter(
-    (m) => Boolean(m.pinCode) && m.pinCode === pinInput
+    (m) => Boolean(m.pinCode) && normalizePin(m.pinCode) === pinInput
   );
 
   if (verifiedMatches.length === 0) {
@@ -1404,7 +1499,7 @@ export async function authenticateStaffAcrossBusinessesDb(input: {
     return {
       ok: false,
       reason: 'invalid_pin',
-      message: 'رمز PIN غير صحيح. يرجى التحقق والمحاولة مرة أخرى.',
+      message: 'رمز PIN غير مطابق للسجل المسجّل. يرجى التحقق والمحاولة مرة أخرى.',
       source,
       warning,
     };
@@ -1469,10 +1564,18 @@ export async function authenticateStaffMemberDb(input: {
 
 
 export function normalizeStaffLoginInputs(identifier: string, pinCode: string) {
+  const normalizedIdentifier = normalizeArabicDigits(identifier || '');
+  const trimmedIdentifier = normalizedIdentifier.trim();
+  const isEmail = trimmedIdentifier.includes('@');
+  const cleanEmail = trimmedIdentifier.toLowerCase();
+  const cleanPhone = normalizedIdentifier.replace(/\s+/g, '');
+  const cleanPin = normalizeArabicDigits(pinCode || '').replace(/\s+/g, '');
   return {
-    cleanEmailOrContact: identifier.trim().toLowerCase(),
-    cleanPhone: identifier.replace(/\s+/g, ''),
-    cleanPin: pinCode.trim(),
+    cleanEmailOrContact: isEmail ? cleanEmail : cleanPhone,
+    cleanEmail,
+    cleanPhone,
+    cleanPin,
+    isEmail,
   };
 }
 
