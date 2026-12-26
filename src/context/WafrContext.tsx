@@ -716,30 +716,33 @@ export function WafrProvider({children}: {children: React.ReactNode}) {
         return false;
       }
 
+      sentBrowserNotificationsRef.current.add(event.key);
+const options: NotificationOptions = {
+  body: event.body,
+  icon: event.icon || '/icons/icon-192.png',
+  tag: event.key,
+};
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.ready
+    .then((reg) => reg.showNotification(event.title, options))
+    .catch(() => {
       try {
-        const notif = new Notification(event.title, {
-          body: event.body,
-          icon: event.icon || undefined,
-          dir: 'rtl',
-          lang: 'ar',
-          tag: event.key,
-        });
-        notif.onclick = () => {
-          try {
-            window.focus();
-          } catch {
-            // ignore focus restrictions
-          }
-          notif.close();
-        };
-        if (!event.forceTest) {
-          sentBrowserNotificationsRef.current.add(event.key);
-          if (sentBrowserNotificationsRef.current.size > 200) {
-            const firstKey = sentBrowserNotificationsRef.current.values().next().value;
-            if (firstKey) sentBrowserNotificationsRef.current.delete(firstKey);
-          }
-        }
-        return true;
+        new Notification(event.title, options);
+      } catch {
+        // Fallback failed
+      }
+    });
+  return true;
+}
+
+try {
+  new Notification(event.title, options);
+  return true;
+} catch {
+  return false;
+}
+
       } catch {
         return false;
       }
