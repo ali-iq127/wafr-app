@@ -736,16 +736,12 @@ if ('serviceWorker' in navigator) {
   return true;
 }
 
-try {
-  new Notification(event.title, options);
-  return true;
-} catch {
-  return false;
-}
+    try {
+      new Notification(event.title, options);
+      return true;
+    } catch {
+      return false;
 
-      } catch {
-        return false;
-      }
     },
     []
   );
