@@ -739,12 +739,11 @@ if ('serviceWorker' in navigator) {
     try {
       new Notification(event.title, options);
       return true;
-    } catch {
+        } catch {
       return false;
+    }
+  }, []);
 
-    },
-    []
-  );
 
   const sendTestBrowserNotification = useCallback((): {ok: boolean; message: string} => {
     if (typeof window === 'undefined' || !('Notification' in window)) {
