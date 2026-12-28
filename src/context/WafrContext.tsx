@@ -387,6 +387,14 @@ interface WafrContextValue {
     note?: string;
     includeStamp?: boolean;
   }) => {pointsEarned: number; reference: string} | null;
+  grantBonusPoints: (params: {
+    customerId: string;
+    merchantId: string;
+    points: number;
+    branch?: string;
+    employeeName?: string;
+    note?: string;
+  }) => {pointsEarned: number; reference: string} | null;
   addStampToCard: (cardId: string, employeeName?: string) => boolean;
   claimStampCardReward: (cardId: string) => Promise<ActiveVoucher | null>;
   redeemReward: (rewardId: string, expectedCafeId?: string) => Promise<ActiveVoucher | null>;
@@ -3310,6 +3318,110 @@ if ('serviceWorker' in navigator) {
     },
     [
       authUserProfile?.role,
+      notify,
+      sendBrowserNotification,
+      state.customers,
+      state.merchants,
+      supabaseConnection.status,
+    ]
+  );
+
+  const grantBonusPoints = useCallback(
+    (params: {
+      customerId: string;
+      merchantId: string;
+      points: number;
+      branch?: string;
+      employeeName?: string;
+      note?: string;
+    }) => {
+      const pointsToGrant = Math.round(Number(params.points));
+      if (!Number.isFinite(pointsToGrant) || pointsToGrant <= 0) {
+        notify('يرجى إدخال عدد نقاط صحيح أكبر من 0', undefined, 'warning');
+        return null;
+      }
+      const customer = state.customers.find((c) => c.id === params.customerId);
+      const merchant = state.merchants.find((m) => m.id === params.merchantId);
+      if (!customer || !merchant) return null;
+      if (customer.cafeId && customer.cafeId !== params.merchantId) {
+        notify('لا يمكن إضافة نقاط لبطاقة تابعة لنشاط تجاري آخر', undefined, 'warning');
+        return null;
+      }
+
+      const {date, time} = nowDateAndTime();
+      const reference = makeReference();
+      const noteText =
+        params.note?.trim() || 'منح نقاط مباشر من لوحة تحكم التاجر';
+      const newTx: LoyaltyTransaction = {
+        id: `tx-${Date.now()}`,
+        reference,
+        date,
+        time,
+        customerId: customer.id,
+        customerName: customer.name,
+        merchantId: merchant.id,
+        merchantName: merchant.name,
+        branch: params.branch?.trim() || merchant.name,
+        employeeName:
+          params.employeeName?.trim() || authUserProfile?.fullName?.trim() || merchant.name,
+        type: 'كسب نقاط',
+        amountIqd: 0,
+        pointsDelta: pointsToGrant,
+        note: noteText,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) =>
+          c.id === customer.id
+            ? {
+                ...c,
+                points: Math.max(0, Math.round(Number(c.points) || 0)) + pointsToGrant,
+                lifetimePoints:
+                  Math.max(0, Math.round(Number(c.lifetimePoints) || 0)) + pointsToGrant,
+                totalVisits: (Number(c.totalVisits) || 0) + 1,
+                totalSavedIqd:
+                  (Number(c.totalSavedIqd) || 0) + pointsToGrant * POINT_VALUE_IQD,
+              }
+            : c
+        ),
+        transactions: [newTx, ...prev.transactions],
+      }));
+
+      if (supabaseConnection.status === 'connected') {
+        void updateCustomerDb(
+          customer.id,
+          {
+            points_balance: Math.max(0, Math.round(Number(customer.points) || 0)) + pointsToGrant,
+            last_visit_at: new Date().toISOString(),
+          },
+          merchant.id
+        );
+        void insertTransactionDb({
+          cafe_id: merchant.id,
+          customer_id: customer.id,
+          type: 'كسب نقاط',
+          points_delta: pointsToGrant,
+          amount_iqd: 0,
+          note: noteText,
+        });
+      }
+
+      notify(
+        `تم منح ${pointsToGrant.toLocaleString('en-US')} نقطة لـ ${customer.name}`,
+        `رقم المرجع: ${reference}`,
+        'success'
+      );
+      sendBrowserNotification({
+        key: `bonus-pts-${reference}`,
+        title: `تم منح ${pointsToGrant.toLocaleString('en-US')} نقطة جديدة`,
+        body: `${merchant.name} · ${customer.name} · المرجع: ${reference}`,
+        icon: merchant.logoUrl,
+      });
+      return {pointsEarned: pointsToGrant, reference};
+    },
+    [
+      authUserProfile?.fullName,
       notify,
       sendBrowserNotification,
       state.customers,
@@ -6614,6 +6726,7 @@ if ('serviceWorker' in navigator) {
         claimBirthdayGift,
         sendBirthdayGreetingSimulation,
         grantPurchasePoints,
+        grantBonusPoints,
         addStampToCard,
         claimStampCardReward,
         redeemReward,

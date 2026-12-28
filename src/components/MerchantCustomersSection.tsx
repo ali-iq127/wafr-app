@@ -7,6 +7,7 @@ import {
   CheckSquare,
   Clock,
   Coins,
+  Plus,
   Search,
   Send,
   Square,
@@ -133,6 +134,7 @@ export function MerchantCustomersSection({merchant}: MerchantCustomersSectionPro
     transactions,
     pushPermission,
     sendBrowserNotification,
+    grantBonusPoints,
     notify,
   } = useWafr();
 
@@ -148,6 +150,12 @@ export function MerchantCustomersSection({merchant}: MerchantCustomersSectionPro
   const [lastResult, setLastResult] = useState<
     (SendCustomerNotificationsResult & {browserNotifSent: boolean}) | null
   >(null);
+
+  const [grantTarget, setGrantTarget] = useState<EnrichedCustomerRow | null>(null);
+  const [grantPointsInput, setGrantPointsInput] = useState('');
+  const [grantNoteInput, setGrantNoteInput] = useState('');
+  const [grantError, setGrantError] = useState<string | null>(null);
+  const [grantSubmitting, setGrantSubmitting] = useState(false);
 
   const templates = useMemo(
     () => [
@@ -413,6 +421,59 @@ export function MerchantCustomersSection({merchant}: MerchantCustomersSectionPro
     }
   };
 
+  const openGrantModal = (row: EnrichedCustomerRow, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setGrantTarget(row);
+    setGrantPointsInput('');
+    setGrantNoteInput('');
+    setGrantError(null);
+  };
+
+  const closeGrantModal = () => {
+    if (grantSubmitting) return;
+    setGrantTarget(null);
+    setGrantPointsInput('');
+    setGrantNoteInput('');
+    setGrantError(null);
+  };
+
+  const handleConfirmGrantPoints = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!grantTarget || grantSubmitting) return;
+
+    const cleanedPoints = normalizeArabicDigits(grantPointsInput).trim();
+    const parsedPoints = Number(cleanedPoints);
+    if (!cleanedPoints || !Number.isFinite(parsedPoints) || parsedPoints <= 0) {
+      setGrantError('يرجى إدخال عدد نقاط صحيح أكبر من 0.');
+      return;
+    }
+
+    setGrantError(null);
+    setGrantSubmitting(true);
+    try {
+      const res = grantBonusPoints({
+        customerId: grantTarget.customer.id,
+        merchantId: merchant.id,
+        points: Math.round(parsedPoints),
+        branch: merchant.name,
+        employeeName: authUserProfile?.fullName || merchant.name,
+        note: grantNoteInput.trim() || undefined,
+      });
+
+      if (!res) {
+        setGrantError('تعذر منح النقاط حالياً. تحقق من بيانات الزبون وحاول مرة أخرى.');
+        return;
+      }
+
+      setGrantTarget(null);
+      setGrantPointsInput('');
+      setGrantNoteInput('');
+      setGrantError(null);
+    } finally {
+      setGrantSubmitting(false);
+    }
+  };
+
   const allFilteredSelected =
     filteredRows.length > 0 && filteredRows.every((r) => selectedIds.has(r.customer.id));
 
@@ -607,7 +668,7 @@ export function MerchantCustomersSection({merchant}: MerchantCustomersSectionPro
           </div>
         ) : (
           <div className="overflow-x-auto -mx-5 sm:-mx-6 px-5 sm:px-6">
-            <table className="w-full text-sm min-w-[720px]">
+            <table className="w-full text-sm min-w-[820px]">
               <thead>
                 <tr className="border-b border-slate-200 text-xs text-slate-500">
                   <th className="py-2.5 pl-2 w-10 text-right">
@@ -628,6 +689,7 @@ export function MerchantCustomersSection({merchant}: MerchantCustomersSectionPro
                   <th className="py-2.5 px-2 text-right font-medium">النقاط الحالية</th>
                   <th className="py-2.5 px-2 text-right font-medium">القسائم (النشطة / الإجمالية)</th>
                   <th className="py-2.5 px-2 text-right font-medium">آخر زيارة / الغياب</th>
+                  <th className="py-2.5 px-2 text-right font-medium whitespace-nowrap">إجراء</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -691,6 +753,16 @@ export function MerchantCustomersSection({merchant}: MerchantCustomersSectionPro
                             </span>
                           )}
                         </div>
+                      </td>
+                      <td className="py-3 px-2 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={(e) => openGrantModal(row, e)}
+                          className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-[#EEF4FF] hover:bg-[#1D63ED] text-[#1D63ED] hover:text-white border border-[#1D63ED]/25 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>منح نقاط</span>
+                        </button>
                       </td>
                     </tr>
                   );
@@ -832,6 +904,152 @@ export function MerchantCustomersSection({merchant}: MerchantCustomersSectionPro
                     type="button"
                     disabled={sending}
                     onClick={() => setSendModalOpen(false)}
+                    className="h-11 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-[#071022] cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Grant Bonus Points Modal */}
+      {grantTarget &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[120] bg-[#040914]/65 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={closeGrantModal}
+          >
+            <div
+              dir="rtl"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="grant-points-modal-title"
+              className="w-full max-w-md max-h-[90vh] overflow-y-auto bg-white rounded-2xl shadow-2xl p-6 space-y-5 animate-modal-enter"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3
+                    id="grant-points-modal-title"
+                    className="text-lg font-bold text-[#071022] flex items-center gap-2"
+                  >
+                    <Coins className="w-5 h-5 text-[#1D63ED]" />
+                    <span>منح نقاط للزبون</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-1">
+                    تُضاف النقاط فوراً وتُسجّل عملية اليوم في سجل {merchant.name}.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeGrantModal}
+                  className="w-9 h-9 rounded-lg hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                  aria-label="إغلاق"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Selected Customer Summary */}
+              <div className="rounded-xl bg-[#F4F7FB] border border-slate-200 px-4 py-3 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-[#071022] truncate">
+                    {grantTarget.customer.name}
+                  </p>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                    {grantTarget.customer.memberCode && (
+                      <span
+                        dir="ltr"
+                        className="font-mono text-[#1D63ED] bg-[#EEF4FF] px-1.5 py-0.5 rounded"
+                      >
+                        {grantTarget.customer.memberCode}
+                      </span>
+                    )}
+                    {grantTarget.customer.phone && (
+                      <span dir="ltr" className="tabular-nums">
+                        {grantTarget.customer.phone}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="text-left shrink-0">
+                  <p className="text-[11px] text-slate-500">الرصيد الحالي</p>
+                  <p className="text-base font-bold text-[#071022] tabular-nums flex items-center justify-end gap-1">
+                    <Coins className="w-3.5 h-3.5 text-[#1D63ED]" />
+                    <span>{grantTarget.points.toLocaleString('en-US')}</span>
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handleConfirmGrantPoints} className="space-y-4">
+                {grantError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700 flex items-center gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{grantError}</span>
+                  </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="grant-points-amount"
+                    className="block text-xs font-semibold text-slate-600 mb-1.5"
+                  >
+                    عدد النقاط المراد منحها
+                  </label>
+                  <input
+                    id="grant-points-amount"
+                    type="number"
+                    min={1}
+                    step={1}
+                    required
+                    autoFocus
+                    dir="ltr"
+                    value={grantPointsInput}
+                    onChange={(e) => {
+                      setGrantPointsInput(e.target.value);
+                      if (grantError) setGrantError(null);
+                    }}
+                    placeholder="مثال: 50"
+                    className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm text-left tabular-nums focus:border-[#1D63ED] focus:outline-none focus:ring-2 focus:ring-[#1D63ED]/15"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="grant-points-note"
+                    className="block text-xs font-semibold text-slate-600 mb-1.5"
+                  >
+                    ملاحظة / سبب المنح (اختياري)
+                  </label>
+                  <textarea
+                    id="grant-points-note"
+                    rows={2}
+                    value={grantNoteInput}
+                    onChange={(e) => setGrantNoteInput(e.target.value)}
+                    placeholder="مثال: هدية ولاء أو تعويض عن طلب سابق"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm resize-none focus:border-[#1D63ED] focus:outline-none focus:ring-2 focus:ring-[#1D63ED]/15"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="submit"
+                    disabled={grantSubmitting}
+                    className="inline-flex items-center gap-1.5 h-11 px-5 rounded-xl bg-[#1D63ED] hover:bg-[#2E73F7] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>{grantSubmitting ? 'جارٍ المنح...' : 'تأكيد ومنح النقاط'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={grantSubmitting}
+                    onClick={closeGrantModal}
                     className="h-11 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-[#071022] cursor-pointer"
                   >
                     إلغاء
